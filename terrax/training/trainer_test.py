@@ -158,6 +158,91 @@ def _make_coupled_model() -> TestLorenz96:
   return model
 
 
+def _make_trainer(
+    model: api.Model,
+    data_loader: data_loading.DataLoader,
+    experiment_dir: str,
+    *,
+    train_stages: list[tuple[int, dict]],
+    eval_inputs_spec: dict,
+    queries_spec: dict,
+    loss: trainer.EvaluatorLike,
+    eval_metrics: trainer.EvaluatorLike,
+    time_sample_offset: np.timedelta64,
+    learning_rate: float = 1e-3,
+    online_metrics_saver: trainer.OnlineMetricsSaver | None = None,
+    **trainer_kwargs,
+) -> trainer.RolloutTrainer:
+  """Returns a trainer that evaluates one batch every 2 training steps.
+
+  Args:
+    model: Model to train. It must not have dynamic inputs.
+    data_loader: Loader of the training and evaluation data.
+    experiment_dir: Directory to which checkpoints are written.
+    train_stages: `(duration, inputs_spec)` of each train stage.
+    eval_inputs_spec: Inputs spec of the evaluation.
+    queries_spec: Queries spec of all train stages and of the evaluation.
+    loss: Loss of all train stages and of the evaluation.
+    eval_metrics: Metrics evaluator of the evaluation.
+    time_sample_offset: Time between the origins of consecutive samples.
+    learning_rate: Learning rate of the Adam optimizer.
+    online_metrics_saver: Defaults to a new `InMemorySaver`.
+    **trainer_kwargs: Other arguments of `RolloutTrainer`.
+  """
+  stage_kwargs = dict(
+      dynamic_inputs_spec={},
+      queries_spec=queries_spec,
+      time_sample_offset=time_sample_offset,
+      batch_size_per_device=1,
+      train_time_slice=None,
+      eval_time_slice=None,
+  )
+  train_schedule = trainer.TrainSchedule(
+      stages=[
+          trainer.TrainStage(
+              duration=duration,
+              inputs_spec=inputs_spec,
+              loss=loss,
+              shuffle_buffer_size=0,
+              **stage_kwargs,
+          )
+          for duration, inputs_spec in train_stages
+      ]
+  )
+  eval_schema = trainer.EvalSchema(
+      cadence=2,
+      inputs_spec=eval_inputs_spec,
+      metrics_evaluator=eval_metrics,
+      loss_evaluator=loss,
+      num_batches=1,
+      name='eval',
+      **stage_kwargs,
+  )
+  trainer_kwargs.setdefault('calibration_modules', None)
+  trainer_kwargs.setdefault('initial_checkpoint', None)
+  return trainer.RolloutTrainer(
+      experiment_dir=experiment_dir,
+      model=model,
+      data_loader=data_loader,
+      process_observations=transforms.Identity(),
+      train_schedule=train_schedule,
+      eval_schedule=trainer.EvalSchedule(stages=[eval_schema]),
+      optimization_config=trainer.OptimizationConfig(
+          optax.adam(learning_rate), ema_num_steps=10
+      ),
+      checkpoint_config=trainer.CheckpointConfig(
+          save_interval_steps=2,
+          keep_every_n_steps=10,
+          model_config_str='{}',
+      ),
+      auto_restart_config=trainer.AutoRestartConfig(),
+      remat_config=trainer.RematConfig(),
+      ensemble_axis=cx.SizedAxis('ensemble', 2),
+      online_metrics_saver=online_metrics_saver or InMemorySaver(),
+      **trainer_kwargs,
+  )
+
+
 class TrainerTest(parameterized.TestCase):
 
   def setUp(self):
@@ -292,17 +377,39 @@ class TrainerTest(parameterized.TestCase):
       queries_specs['fixed_point'] = {'x': cx.Scalar()}
     return queries_specs
 
-  @parameterized.named_parameters(
-      dict(testcase_name='default', include_initial_loss=False),
-      dict(testcase_name='with_initial_loss', include_initial_loss=True),
-  )
-  def test_trainer(self, include_initial_loss: bool):
+  def assertNoErrorBeforeTraining(
+      self, metrics_saver, all_data, mse_variables: dict[str, tuple[str, str]]
+  ):
+    """Asserts that the MSEs of the evaluation at step 0 are zero.
+
+    The models that this is used with reproduce the data exactly before they
+    are trained, so their predictions equal the targets of the same lead time.
+
+    Args:
+      metrics_saver: Saver that the trainer wrote its online metrics to.
+      all_data: Datasets that the trainer loaded, keyed by dataset key.
+      mse_variables: Dataset key and variable name of each MSE metric, keyed by
+        the key of the metric.
+    """
+    step, online_metrics = metrics_saver.metrics[0]
+    self.assertEqual(step, 0)
+    for split in ('train', 'eval', 'eval_ema'):
+      values = getattr(online_metrics, split)
+      self.assertContainsSubset(mse_variables, values)
+      for key, (dataset_key, variable) in mse_variables.items():
+        # Predictions and targets come from the same float32 operations. If
+        # these are compiled differently, each of the at most 40 model steps
+        # can add a relative rounding error of about 1e-7. That stays below
+        # 1e-4 of the largest value of the variable.
+        max_abs = float(np.abs(all_data[dataset_key][variable]).max())
+        self.assertLess(
+            values[key], (1e-4 * max_abs) ** 2, msg=f'{split}: {key}'
+        )
+
+  def test_trainer_multiple_train_stages(self):
     model, all_data = self.create_model_and_data(multiscale=False)
-    queries_specs = self._create_queries_specs(model)
-    data_loader = self._create_data_loader(all_data)
-    time_mask_coord = coordinates.TimeDelta([np.timedelta64(0, 's')])
     masked_t0_scaler = scaling.CoordinateMaskScaler(
-        mask_coord=time_mask_coord,
+        mask_coord=coordinates.TimeDelta([np.timedelta64(0, 's')]),
         masked_value=0.5,
         unmasked_value=1.0,
     )
@@ -311,217 +418,51 @@ class TrainerTest(parameterized.TestCase):
         dims_to_reduce=('ensemble', 'batch', 'k'),
         scale_by=[masked_t0_scaler, leadtime_scaler],
     )
-    eval_metrics = evaluators.FlattenedEvaluator(eval_metrics)
-    loss = evaluators.FlattenedEvaluator(loss)
     dt_slow = model.timestep * 4
 
-    optimizer = optax.adam(1e-3)
-    opt_config = trainer.OptimizationConfig(optimizer, ema_num_steps=10)
-
-    train_stages = []
-    for steps in [2, 5]:
+    def inputs_spec(steps: int):
       timedelta = coordinates.TimeDelta(np.arange(steps) * dt_slow)
-      inputs_spec = _construct_spec(model.inputs_spec, timedelta)
-      dyn_spec = _construct_spec(model.dynamic_inputs_spec, timedelta)
-      train_stages.append(
-          trainer.TrainStage(
-              duration=steps,
-              inputs_spec=inputs_spec,
-              dynamic_inputs_spec=dyn_spec,
-              queries_spec=queries_specs,
-              loss=loss,
-              time_sample_offset=dt_slow,
-              batch_size_per_device=1,
-              shuffle_buffer_size=0,
-              train_time_slice=None,
-              eval_time_slice=None,
-          )
-      )
-    train_schedule = trainer.TrainSchedule(stages=train_stages)
+      return _construct_spec(model.inputs_spec, timedelta)
 
-    eval_timedelta = coordinates.TimeDelta(np.arange(10) * dt_slow)
-    eval_inputs_spec = _construct_spec(model.inputs_spec, eval_timedelta)
-    eval_dyn_spec = _construct_spec(model.dynamic_inputs_spec, eval_timedelta)
-    eval_schedule = trainer.EvalSchedule(
-        stages=[
-            trainer.EvalSchema(
-                cadence=2,
-                inputs_spec=eval_inputs_spec,
-                dynamic_inputs_spec=eval_dyn_spec,
-                queries_spec=queries_specs,
-                metrics_evaluator=eval_metrics,
-                loss_evaluator=loss,
-                time_sample_offset=dt_slow,
-                batch_size_per_device=1,
-                num_batches=1,
-                train_time_slice=None,
-                eval_time_slice=None,
-                name='eval',
-            )
-        ]
-    )
-
-    checkpoint_config = trainer.CheckpointConfig(
-        save_interval_steps=2,
-        keep_every_n_steps=10,
-        model_config_str='{}',
-        metadata={},
-    )
-
-    auto_restart = trainer.AutoRestartConfig()
-    remat = trainer.RematConfig()
-    process_obs = transforms.Identity()
     metrics_saver = InMemorySaver()
-    rollout_trainer = trainer.RolloutTrainer(
-        experiment_dir=self.test_dir,
-        model=model,
-        data_loader=data_loader,
-        process_observations=process_obs,
-        calibration_modules=None,
-        train_schedule=train_schedule,
-        eval_schedule=eval_schedule,
-        optimization_config=opt_config,
-        initial_checkpoint=None,
-        checkpoint_config=checkpoint_config,
-        auto_restart_config=auto_restart,
-        remat_config=remat,
-        ensemble_axis=cx.SizedAxis('ensemble', 2),
+    rollout_trainer = _make_trainer(
+        model,
+        self._create_data_loader(all_data),
+        self.test_dir,
+        train_stages=[(3, inputs_spec(2)), (4, inputs_spec(5))],
+        eval_inputs_spec=inputs_spec(10),
+        queries_spec=self._create_queries_specs(model),
+        loss=evaluators.FlattenedEvaluator(loss),
+        eval_metrics=evaluators.FlattenedEvaluator(eval_metrics),
+        time_sample_offset=dt_slow,
         online_metrics_saver=metrics_saver,
-        include_initial_loss=include_initial_loss,
+        include_initial_loss=True,
     )
     rollout_trainer.run_training()
 
-    self.assertTrue(metrics_saver.metrics)
-    self.assertTrue(os.path.exists(os.path.join(self.test_dir, 'checkpoints')))
+    self.assertNoErrorBeforeTraining(
+        metrics_saver, all_data, {'eval.mse/slow.x': ('slow', 'x')}
+    )
+    # The stages train for 3 and 4 steps. Metrics are saved after the last
+    # step, and checkpoints at the end of each stage. Step 3 is not a multiple
+    # of `save_interval_steps`, so only the end of the first stage saves it.
+    last_step, _ = metrics_saver.metrics[-1]
+    self.assertEqual(last_step, 7)
+    checkpoint_manager = rollout_trainer.checkpoint_manager
+    self.assertContainsSubset([3, 7], checkpoint_manager.all_steps())
+    self.assertEqual(checkpoint_manager.latest_step(), 7)
 
   @parameterized.named_parameters(
       dict(testcase_name='default', include_initial_loss=False),
       dict(testcase_name='with_initial_loss', include_initial_loss=True),
   )
-  def test_trainer_nested(self, include_initial_loss: bool):
-    model, all_data = self.create_model_and_data(multiscale=True)
-    queries_specs = self._create_queries_specs(model)
-    data_loader = self._create_data_loader(all_data)
-    eval_metrics, loss = self._create_evaluators(
-        dims_to_reduce=('ensemble', 'batch', 'k', 'j')
-    )
-    # Using nested evaluators for nested inputs.
-    eval_metrics = evaluators.NestedEvaluators(
-        evaluators={'slow': eval_metrics, 'fast': eval_metrics}
-    )
-    loss = evaluators.NestedEvaluators(evaluators={'slow': loss, 'fast': loss})
-
-    optimizer = optax.adam(1e-3)
-    opt_config = trainer.OptimizationConfig(optimizer, ema_num_steps=10)
-
-    # Create train stage with nested data specs
-    train_stages = []
-    # 2 slow steps = 5 fast steps (0, 1, 2, 3, 4) if dt_slow=4*dt_fast
-    slow_steps = 2
-    dt_slow = model.timestep * 4
-    dt_fast = model.timestep
-
-    fast_steps = (slow_steps - 1) * 4 + 1
-    timedelta_slow = coordinates.TimeDelta(np.arange(slow_steps) * dt_slow)
-    timedelta_fast = coordinates.TimeDelta(np.arange(fast_steps) * dt_fast)
-
-    # inputs_spec must match model structure
-    inputs_spec = {
-        'slow': _construct_spec(model.inputs_spec['slow'], timedelta_slow),
-        'fast': _construct_spec(model.inputs_spec['fast'], timedelta_fast),
-    }
-    # Dynamic inputs are empty for this model, so we don't need to set them.
-    dyn_spec = {}
-
-    train_stages.append(
-        trainer.TrainStage(
-            duration=5,
-            inputs_spec=inputs_spec,
-            dynamic_inputs_spec=dyn_spec,
-            queries_spec=queries_specs,
-            loss=loss,
-            time_sample_offset=dt_slow,
-            batch_size_per_device=1,
-            shuffle_buffer_size=0,
-            train_time_slice=None,
-            eval_time_slice=None,
-        )
-    )
-    train_schedule = trainer.TrainSchedule(stages=train_stages)
-
-    eval_slow_steps = 4
-    eval_fast_steps = (eval_slow_steps - 1) * 4 + 1
-    eval_td_slow = coordinates.TimeDelta(np.arange(eval_slow_steps) * dt_slow)
-    eval_td_fast = coordinates.TimeDelta(np.arange(eval_fast_steps) * dt_fast)
-    eval_inputs_spec = {
-        'slow': _construct_spec(model.inputs_spec['slow'], eval_td_slow),
-        'fast': _construct_spec(model.inputs_spec['fast'], eval_td_fast),
-    }
-    eval_dyn_spec = {}
-    eval_schedule = trainer.EvalSchedule(
-        stages=[
-            trainer.EvalSchema(
-                cadence=2,
-                inputs_spec=eval_inputs_spec,
-                dynamic_inputs_spec=eval_dyn_spec,
-                queries_spec=queries_specs,
-                metrics_evaluator=eval_metrics,
-                loss_evaluator=loss,
-                time_sample_offset=dt_slow,
-                batch_size_per_device=1,
-                num_batches=1,
-                train_time_slice=None,
-                eval_time_slice=None,
-                name='eval',
-            )
-        ]
-    )
-
-    checkpoint_config = trainer.CheckpointConfig(
-        save_interval_steps=2,
-        keep_every_n_steps=10,
-        model_config_str='{}',
-        metadata={},
-    )
-
-    auto_restart = trainer.AutoRestartConfig()
-    remat = trainer.RematConfig()
-    process_obs = transforms.Identity()
-    metrics_saver = InMemorySaver()
-    rollout_trainer = trainer.RolloutTrainer(
-        experiment_dir=self.test_dir,
-        model=model,
-        data_loader=data_loader,
-        process_observations=process_obs,
-        calibration_modules=None,
-        train_schedule=train_schedule,
-        eval_schedule=eval_schedule,
-        optimization_config=opt_config,
-        initial_checkpoint=None,
-        checkpoint_config=checkpoint_config,
-        auto_restart_config=auto_restart,
-        remat_config=remat,
-        ensemble_axis=cx.SizedAxis('ensemble', 2),
-        online_metrics_saver=metrics_saver,
-        include_initial_loss=include_initial_loss,
-    )
-    rollout_trainer.run_training()
-
-    self.assertTrue(metrics_saver.metrics)
-    self.assertTrue(os.path.exists(os.path.join(self.test_dir, 'checkpoints')))
-
-  def test_all_features(self):
+  def test_trainer_nested_cadences(self, include_initial_loss: bool):
     model, all_data = self.create_model_and_data(
         multiscale=True, add_fixed_point_obs_operator=True
     )
-    queries_specs = self._create_queries_specs(
-        model, add_fixed_point_obs_operator=False
-    )
-    data_loader = self._create_data_loader(all_data)
     eval_metrics, loss = self._create_evaluators(
         dims_to_reduce=('ensemble', 'batch', 'k', 'j')
     )
-    # Using nested evaluators for nested inputs.
     fixed_point_eval_metrics, fixed_point_loss = self._create_evaluators(
         ('ensemble', 'batch')
     )
@@ -535,104 +476,50 @@ class TrainerTest(parameterized.TestCase):
     loss = evaluators.NestedEvaluators(
         evaluators={'slow': loss, 'fast': loss, 'fixed_point': fixed_point_loss}
     )
+    dt = model.timestep
 
-    optimizer = optax.adam(1e-3)
-    opt_config = trainer.OptimizationConfig(optimizer, ema_num_steps=10)
+    def inputs_spec(fixed_point_steps: int):
+      # 'fast' data is available every model step, 'slow' data every 4 steps
+      # and 'fixed_point' data every 8 steps.
+      def timedelta(stride: int):
+        steps = fixed_point_steps * 8 // stride
+        return coordinates.TimeDelta(np.arange(steps + 1) * stride * dt)
 
-    # Create train stage with nested data specs
-    train_stages = []
-    # 2 slow steps = 5 fast steps (0, 1, 2, 3, 4) if dt_slow=4*dt_fast
-    slow_steps = 2
-    dt_slow = model.timestep * 4
-    dt_fast = model.timestep
+      model_spec = model.inputs_spec
+      return {
+          'slow': _construct_spec(model_spec['slow'], timedelta(4)),
+          'fast': _construct_spec(model_spec['fast'], timedelta(1)),
+          'fixed_point': {'x': timedelta(8)},
+      }
 
-    fast_steps = (slow_steps - 1) * 4 + 1
-    timedelta_slow = coordinates.TimeDelta(np.arange(slow_steps) * dt_slow)
-    timedelta_fast = coordinates.TimeDelta(np.arange(fast_steps) * dt_fast)
-
-    # inputs_spec must match model structure
-    inputs_spec = {
-        'slow': _construct_spec(model.inputs_spec['slow'], timedelta_slow),
-        'fast': _construct_spec(model.inputs_spec['fast'], timedelta_fast),
-    }
-    # Dynamic inputs are empty for this model, so we don't need to set them.
-    dyn_spec = {}
-
-    train_stages.append(
-        trainer.TrainStage(
-            duration=5,
-            inputs_spec=inputs_spec,
-            dynamic_inputs_spec=dyn_spec,
-            queries_spec=queries_specs,
-            loss=loss,
-            time_sample_offset=dt_slow,
-            batch_size_per_device=1,
-            shuffle_buffer_size=0,
-            train_time_slice=None,
-            eval_time_slice=None,
-        )
-    )
-    train_schedule = trainer.TrainSchedule(stages=train_stages)
-
-    eval_slow_steps = 4
-    eval_fast_steps = (eval_slow_steps - 1) * 4 + 1
-    eval_td_slow = coordinates.TimeDelta(np.arange(eval_slow_steps) * dt_slow)
-    eval_td_fast = coordinates.TimeDelta(np.arange(eval_fast_steps) * dt_fast)
-    eval_inputs_spec = {
-        'slow': _construct_spec(model.inputs_spec['slow'], eval_td_slow),
-        'fast': _construct_spec(model.inputs_spec['fast'], eval_td_fast),
-    }
-    eval_dyn_spec = {}
-    eval_schedule = trainer.EvalSchedule(
-        stages=[
-            trainer.EvalSchema(
-                cadence=2,
-                inputs_spec=eval_inputs_spec,
-                dynamic_inputs_spec=eval_dyn_spec,
-                queries_spec=queries_specs,
-                metrics_evaluator=eval_metrics,
-                loss_evaluator=loss,
-                time_sample_offset=dt_slow,
-                batch_size_per_device=1,
-                num_batches=1,
-                train_time_slice=None,
-                eval_time_slice=None,
-                name='eval',
-            )
-        ]
-    )
-
-    checkpoint_config = trainer.CheckpointConfig(
-        save_interval_steps=2,
-        keep_every_n_steps=10,
-        model_config_str='{}',
-        metadata={},
-    )
-
-    auto_restart = trainer.AutoRestartConfig()
-    remat = trainer.RematConfig()
-    process_obs = transforms.Identity()
     metrics_saver = InMemorySaver()
-    rollout_trainer = trainer.RolloutTrainer(
-        experiment_dir=self.test_dir,
-        model=model,
-        data_loader=data_loader,
-        process_observations=process_obs,
-        calibration_modules=None,
-        train_schedule=train_schedule,
-        eval_schedule=eval_schedule,
-        optimization_config=opt_config,
-        initial_checkpoint=None,
-        checkpoint_config=checkpoint_config,
-        auto_restart_config=auto_restart,
-        remat_config=remat,
-        ensemble_axis=cx.SizedAxis('ensemble', 2),
+    rollout_trainer = _make_trainer(
+        model,
+        self._create_data_loader(all_data),
+        self.test_dir,
+        train_stages=[(3, inputs_spec(1))],
+        eval_inputs_spec=inputs_spec(2),
+        queries_spec=self._create_queries_specs(
+            model, add_fixed_point_obs_operator=True
+        ),
+        loss=loss,
+        eval_metrics=eval_metrics,
+        time_sample_offset=8 * dt,
         online_metrics_saver=metrics_saver,
+        include_initial_loss=include_initial_loss,
     )
     rollout_trainer.run_training()
 
-    self.assertTrue(metrics_saver.metrics)
-    self.assertTrue(os.path.exists(os.path.join(self.test_dir, 'checkpoints')))
+    self.assertNoErrorBeforeTraining(
+        metrics_saver,
+        all_data,
+        {
+            'eval.slow.mse/x': ('slow', 'x'),
+            'eval.fast.mse/y': ('fast', 'y'),
+            'eval.fixed_point.mse/x': ('fixed_point', 'x'),
+        },
+    )
+    self.assertEqual(rollout_trainer.checkpoint_manager.latest_step(), 3)
 
   def _create_single_stage_trainer(self, model, all_data, queries_spec, name):
     """Returns a trainer with a single short train stage and no evaluation."""
@@ -721,6 +608,58 @@ class TrainerTest(parameterized.TestCase):
     for name in extra_entries:
       with self.subTest(name):
         np.testing.assert_allclose(losses[name], losses['base'], rtol=1e-6)
+
+  def test_train_step_loss_matches_compute_rollout_aggregations(self):
+    _, all_data = self.create_model_and_data(multiscale=False)
+    # The data is generated with forcing=10, so that the loss is not zero.
+    model = TestLorenz96(
+        k_axis=cx.LabeledAxis('k', np.arange(8)),
+        dt=0.01,
+        forcing=nnx.Param(jnp.array(8.0)),
+    )
+    rollout_trainer = self._create_single_stage_trainer(
+        model, all_data, self._create_queries_specs(model), 'trainer'
+    )
+    _, _, experiment_state = rollout_trainer.initialize_experiment()
+    train_iter, train_step_fn, _ = (
+        rollout_trainer.build_train_and_eval_iterators(0)
+    )
+    inputs, dynamic_data = next(train_iter)
+    _, trainer_loss = train_step_fn(experiment_state, 0, inputs, dynamic_data)
+
+    [stage] = rollout_trainer.train_schedule.stages
+    batch_axis = rollout_trainer.data_loader.make_batch_axis(
+        stage.batch_size_per_device
+    )
+    ensemble_axis = rollout_trainer.ensemble_axis
+    scan_specs = trainer.make_rollout_scan_specs(
+        stage.inputs_spec, stage.queries_spec, model.timestep
+    )
+    # The model has no random processes, so the values of the keys are unused.
+    rng = cx.field(
+        jax.random.split(
+            jax.random.key(0), (batch_axis.size, ensemble_axis.size)
+        ),
+        batch_axis,
+        ensemble_axis,
+    )
+    (agg_states,) = trainer.compute_rollout_aggregations(
+        model,
+        transforms.Identity(),
+        inputs,
+        dynamic_data,
+        rng,
+        [stage.loss],
+        scan_specs,
+        batch_axis=batch_axis,
+        ensemble_axis=ensemble_axis,
+    )
+    loss = stage.loss.evaluate_total({}, {}, agg_states).data
+
+    self.assertGreater(float(loss), 0.0)
+    # Both values come from the same float32 operations, which may be fused
+    # differently in the compiled train step.
+    np.testing.assert_allclose(trainer_loss, loss, rtol=1e-5)
 
   @parameterized.named_parameters(
       dict(testcase_name='wrap', wrap=True),
@@ -922,54 +861,19 @@ class TrainerTest(parameterized.TestCase):
       *,
       freeze_damping: bool = False,
       duration: int = 2,
-      initial_checkpoint: trainer.InitialCheckpoint | None = None,
       trainable_parameters_filter: nnx.filterlib.Filter | None = None,
-      online_metrics_saver: trainer.OnlineMetricsSaver | None = None,
-      evaluate_on_restore: bool = False,
       loss: trainer.EvaluatorLike | None = None,
+      **trainer_kwargs,
   ) -> trainer.RolloutTrainer:
     """Returns a trainer for a model created by `_make_coupled_model`."""
-    queries_specs = self._create_queries_specs(model)
     eval_metrics, crps_loss = self._create_evaluators(
         dims_to_reduce=('ensemble', 'batch', 'k')
     )
-    eval_metrics = evaluators.FlattenedEvaluator(eval_metrics)
     if loss is None:
       loss = evaluators.FlattenedEvaluator(crps_loss)
     dt_slow = model.timestep * 4
     timedelta = coordinates.TimeDelta(np.arange(2) * dt_slow)
     inputs_spec = _construct_spec(model.inputs_spec, timedelta)
-    dyn_spec = _construct_spec(model.dynamic_inputs_spec, timedelta)
-    train_stage = trainer.TrainStage(
-        duration=duration,
-        inputs_spec=inputs_spec,
-        dynamic_inputs_spec=dyn_spec,
-        queries_spec=queries_specs,
-        loss=loss,
-        time_sample_offset=dt_slow,
-        batch_size_per_device=1,
-        shuffle_buffer_size=0,
-        train_time_slice=None,
-        eval_time_slice=None,
-    )
-    eval_schedule = trainer.EvalSchedule(
-        stages=[
-            trainer.EvalSchema(
-                cadence=2,
-                inputs_spec=inputs_spec,
-                dynamic_inputs_spec=dyn_spec,
-                queries_spec=queries_specs,
-                metrics_evaluator=eval_metrics,
-                loss_evaluator=loss,
-                time_sample_offset=dt_slow,
-                batch_size_per_device=1,
-                num_batches=1,
-                train_time_slice=None,
-                eval_time_slice=None,
-                name='eval',
-            )
-        ]
-    )
     calibrators = None
     if freeze_damping:
       calibrators = [
@@ -982,29 +886,20 @@ class TrainerTest(parameterized.TestCase):
       # to verify RolloutTrainer still restricts trainable parameters to
       # nnx.Param. Without tagged variables, all params are trainable.
       trainable_parameters_filter = nnx.Not(nnx.WithTag('non_trainable'))
-    return trainer.RolloutTrainer(
-        experiment_dir=experiment_dir,
-        model=model,
-        data_loader=data_loader,
-        process_observations=transforms.Identity(),
+    return _make_trainer(
+        model,
+        data_loader,
+        experiment_dir,
+        train_stages=[(duration, inputs_spec)],
+        eval_inputs_spec=inputs_spec,
+        queries_spec=self._create_queries_specs(model),
+        loss=loss,
+        eval_metrics=evaluators.FlattenedEvaluator(eval_metrics),
+        time_sample_offset=dt_slow,
+        learning_rate=1e-1,
         calibration_modules=calibrators,
-        train_schedule=trainer.TrainSchedule(stages=[train_stage]),
-        eval_schedule=eval_schedule,
-        optimization_config=trainer.OptimizationConfig(
-            optax.adam(1e-1), ema_num_steps=10
-        ),
-        initial_checkpoint=initial_checkpoint,
-        checkpoint_config=trainer.CheckpointConfig(
-            save_interval_steps=2,
-            keep_every_n_steps=10,
-            model_config_str='{}',
-        ),
-        auto_restart_config=trainer.AutoRestartConfig(),
-        remat_config=trainer.RematConfig(),
-        ensemble_axis=cx.SizedAxis('ensemble', 2),
-        online_metrics_saver=online_metrics_saver or InMemorySaver(),
         trainable_parameters_filter=trainable_parameters_filter,
-        evaluate_on_restore=evaluate_on_restore,
+        **trainer_kwargs,
     )
 
   def test_trainer_with_trainable_parameters_filter(self):
@@ -1252,103 +1147,285 @@ class TrainerTest(parameterized.TestCase):
     self.assertContainsSubset(expected_keys, online_metrics.eval)
 
   @parameterized.named_parameters(
-      dict(
-          testcase_name='default',
-          include_initial_loss=False,
-          use_data_loading_callback=False,
-      ),
-      dict(
-          testcase_name='with_initial_loss',
-          include_initial_loss=True,
-          use_data_loading_callback=False,
-      ),
-      dict(
-          testcase_name='with_callback',
-          include_initial_loss=False,
-          use_data_loading_callback=True,
-      ),
+      dict(testcase_name='default'),
+      dict(testcase_name='with_initial_loss', include_initial_loss=True),
+      dict(testcase_name='with_callback', use_data_loading_callback=True),
   )
-  def test_trainer_multi_slice_init(
-      self, include_initial_loss: bool, use_data_loading_callback: bool
-  ):
+  def test_trainer_multi_slice_init(self, **trainer_kwargs):
     _, all_data = self.create_model_and_data(multiscale=False)
     k = cx.LabeledAxis('k', np.arange(8))
     model = MultiSliceLorenz96(k_axis=k, dt=0.01, forcing=nnx.Param(10.0))
-    queries_specs = self._create_queries_specs(model)
-    data_loader = self._create_data_loader(all_data)
     eval_metrics, loss = self._create_evaluators(
         dims_to_reduce=('ensemble', 'batch', 'k')
     )
-    eval_metrics = evaluators.FlattenedEvaluator(eval_metrics)
-    loss = evaluators.FlattenedEvaluator(loss)
     dt_slow = model.timestep * 4
 
-    optimizer = optax.adam(1e-3)
-    opt_config = trainer.OptimizationConfig(optimizer, ema_num_steps=10)
-
-    # Timedeltas start at -dt_slow so assimilation receives [-dt_slow, 0].
-    train_td = coordinates.TimeDelta(np.arange(-1, 3) * dt_slow)
-    inputs_spec = _construct_spec(model.inputs_spec, train_td)
-    dyn_spec = _construct_spec(model.dynamic_inputs_spec, train_td)
-    train_stage = trainer.TrainStage(
-        duration=2,
-        inputs_spec=inputs_spec,
-        dynamic_inputs_spec=dyn_spec,
-        queries_spec=queries_specs,
-        loss=loss,
-        time_sample_offset=dt_slow,
-        batch_size_per_device=1,
-        shuffle_buffer_size=0,
-        train_time_slice=None,
-        eval_time_slice=None,
-    )
-    eval_td = coordinates.TimeDelta(np.arange(-1, 5) * dt_slow)
-    eval_inputs_spec = _construct_spec(model.inputs_spec, eval_td)
-    eval_dyn_spec = _construct_spec(model.dynamic_inputs_spec, eval_td)
-    eval_schedule = trainer.EvalSchedule(
-        stages=[
-            trainer.EvalSchema(
-                cadence=2,
-                inputs_spec=eval_inputs_spec,
-                dynamic_inputs_spec=eval_dyn_spec,
-                queries_spec=queries_specs,
-                metrics_evaluator=eval_metrics,
-                loss_evaluator=loss,
-                time_sample_offset=dt_slow,
-                batch_size_per_device=1,
-                num_batches=1,
-                train_time_slice=None,
-                eval_time_slice=None,
-                name='eval',
-            )
-        ]
-    )
+    def inputs_spec(steps: int):
+      # Timedeltas start at -dt_slow so assimilation receives [-dt_slow, 0].
+      timedelta = coordinates.TimeDelta(np.arange(-1, steps) * dt_slow)
+      return _construct_spec(model.inputs_spec, timedelta)
 
     metrics_saver = InMemorySaver()
-    rollout_trainer = trainer.RolloutTrainer(
-        experiment_dir=self.test_dir,
-        model=model,
-        data_loader=data_loader,
-        process_observations=transforms.Identity(),
-        calibration_modules=None,
-        train_schedule=trainer.TrainSchedule(stages=[train_stage]),
-        eval_schedule=eval_schedule,
-        optimization_config=opt_config,
-        initial_checkpoint=None,
-        checkpoint_config=trainer.CheckpointConfig(
-            save_interval_steps=2,
-            keep_every_n_steps=10,
-            model_config_str='{}',
-        ),
-        auto_restart_config=trainer.AutoRestartConfig(),
-        remat_config=trainer.RematConfig(),
-        ensemble_axis=cx.SizedAxis('ensemble', 2),
+    rollout_trainer = _make_trainer(
+        model,
+        self._create_data_loader(all_data),
+        self.test_dir,
+        train_stages=[(2, inputs_spec(3))],
+        eval_inputs_spec=inputs_spec(5),
+        queries_spec=self._create_queries_specs(model),
+        loss=evaluators.FlattenedEvaluator(loss),
+        eval_metrics=evaluators.FlattenedEvaluator(eval_metrics),
+        time_sample_offset=dt_slow,
         online_metrics_saver=metrics_saver,
-        include_initial_loss=include_initial_loss,
-        use_data_loading_callback=use_data_loading_callback,
+        **trainer_kwargs,
     )
     rollout_trainer.run_training()
-    self.assertTrue(metrics_saver.metrics)
+
+    self.assertNoErrorBeforeTraining(
+        metrics_saver, all_data, {'eval.mse/slow.x': ('slow', 'x')}
+    )
+
+
+def _mse_evaluator(dims_to_reduce, scale_by=()) -> evaluators.Evaluator:
+  aggregator = aggregation.Aggregator(
+      dims_to_reduce=dims_to_reduce, weight_by=[], scale_by=scale_by
+  )
+  return evaluators.Evaluator(
+      metrics={'mse': deterministic_metrics.MSE()},
+      aggregators={'mse': aggregator},
+  )
+
+
+class ComputeRolloutAggregationsTest(absltest.TestCase):
+  """Tests `compute_rollout_aggregations` on a model with known dynamics.
+
+  The model adds `[1, -2]` to `x` in every step, so that its state `n` steps
+  after initialization from `x0` is `x0 + n * [1, -2]`. The 'slow' dataset is
+  available every 2 steps and the 'fixed_point' dataset, which observes
+  `x[k=1]`, every 4 steps. All values are small integers, so the expected
+  metric values below are computed by hand.
+
+  Predictions of 'slow' x for the two batch elements are:
+    step 0: [[0, 1], [2, -1]] (initialized from the data)
+    step 2: [[2, -3], [4, -5]]
+    step 4: [[4, -7], [6, -9]]
+    step 6: [[6, -11], [8, -13]]
+    step 8: [[8, -15], [10, -17]]
+  and of 'fixed_point' x: [1, -1] at step 0, [-7, -9] at step 4 and
+  [-15, -17] at step 8.
+
+  The errors of 'slow' x are:
+    step 2: [[-1, 0], [0, -1]], with squares that sum to 2
+    step 4: [[0, -2], [-3, 0]], with squares that sum to 13
+    step 6: [[0, -1], [1, 0]], with squares that sum to 2
+    step 8: [[0, 0], [-2, 0]], with squares that sum to 4
+  and of 'fixed_point' x: [-2, 0] at step 0, [-1, -3] at step 4 and [0, 2] at
+  step 8.
+  """
+
+  def _make_model(self) -> lorenz96.LearnedLorenz96:
+    k = cx.LabeledAxis('k', np.arange(2))
+    step_delta = cx.field(np.array([1.0, -2.0], np.float32), k)
+    model = lorenz96.LearnedLorenz96(
+        k_axis=k,
+        dt=0.01,
+        transform=transforms.WrapFn(lambda inputs: {'x_delta': step_delta}),
+    )
+    model.operators['fixed_point'] = (
+        observation_operators.TransformObservationOperator(
+            transforms.Sel({'k': 1})
+        )
+    )
+    return model
+
+  def _lead_time_scaler(self, step: int, scale: float) -> scaling.ScaleFactor:
+    """Returns a scaler of the statistics `step` model steps into a rollout."""
+    return scaling.CoordinateMaskScaler(
+        mask_coord=coordinates.TimeDelta([step * self._make_model().timestep]),
+        masked_value=scale,
+    )
+
+  def _evaluate(
+      self,
+      evaluator: trainer.EvaluatorLike,
+      with_fixed_point: bool,
+      include_initial_loss: bool = False,
+  ):
+    """Returns metric values of `evaluator` over an 8 step rollout."""
+    model = self._make_model()
+    k = model.k_axis
+    batch_axis = cx.SizedAxis('batch', 2)
+    ensemble_axis = cx.SizedAxis('ensemble', 2)
+
+    slow_timedelta = coordinates.TimeDelta(np.arange(5) * 2 * model.timestep)
+    slow_x = np.array(
+        [
+            [[0, 1], [3, -3], [4, -5], [6, -10], [8, -15]],
+            [[2, -1], [4, -4], [9, -9], [7, -13], [12, -17]],
+        ],
+        np.float32,
+    )
+    slow_time = jdt.to_datetime(
+        np.datetime64('2000-01-01') + slow_timedelta.deltas
+    )
+    inputs = {
+        'slow': {
+            'x': cx.field(slow_x, batch_axis, slow_timedelta, k),
+            'time': cx.field(slow_time, slow_timedelta).broadcast_like(
+                cx.coords.compose(batch_axis, slow_timedelta)
+            ),
+        }
+    }
+    inputs_spec = {
+        'slow': {
+            'x': cx.coords.compose(slow_timedelta, k),
+            'time': slow_timedelta,
+        }
+    }
+    queries_spec = {'slow': {'x': k}}
+    if with_fixed_point:
+      fixed_point_timedelta = coordinates.TimeDelta(
+          np.arange(3) * 4 * model.timestep
+      )
+      fixed_point_x = np.array([[3, -6, -15], [-1, -6, -19]], np.float32)
+      inputs['fixed_point'] = {
+          'x': cx.field(fixed_point_x, batch_axis, fixed_point_timedelta)
+      }
+      inputs_spec['fixed_point'] = {'x': fixed_point_timedelta}
+      queries_spec['fixed_point'] = {'x': cx.Scalar()}
+    # The model has no random processes, so the values of the keys are unused.
+    rng = cx.field(
+        jax.random.split(jax.random.key(0), (2, 2)), batch_axis, ensemble_axis
+    )
+
+    scan_specs = trainer.make_rollout_scan_specs(
+        inputs_spec, queries_spec, model.timestep
+    )
+    (agg_states,) = trainer.compute_rollout_aggregations(
+        model,
+        transforms.Identity(),
+        inputs,
+        {},
+        rng,
+        [evaluator],
+        scan_specs,
+        batch_axis=batch_axis,
+        ensemble_axis=ensemble_axis,
+        include_initial_loss=include_initial_loss,
+    )
+    return evaluator.evaluate_metrics({}, {}, agg_states)
+
+  def _compute_mse(
+      self,
+      with_fixed_point: bool,
+      include_initial_loss: bool = False,
+      scale_by=(),
+  ) -> dict[str, float]:
+    """Returns MSE of `x` over an 8 step rollout for each dataset."""
+    mse_evaluators = {
+        'slow': _mse_evaluator(('ensemble', 'batch', 'k'), scale_by)
+    }
+    if with_fixed_point:
+      mse_evaluators['fixed_point'] = _mse_evaluator(
+          ('ensemble', 'batch'), scale_by
+      )
+    metric_values = self._evaluate(
+        evaluators.NestedEvaluators(mse_evaluators),
+        with_fixed_point,
+        include_initial_loss,
+    )
+    return {
+        dataset_key: float(values['mse']['x'].data)
+        for dataset_key, values in metric_values.items()
+    }
+
+  def assertMetricsEqual(self, actual: dict[str, float], expected):
+    self.assertCountEqual(actual, expected)
+    for key, expected_value in expected.items():
+      # Inputs, predictions and errors are integers that are exact in float32,
+      # so only the final division can round.
+      np.testing.assert_allclose(
+          actual[key], expected_value, rtol=1e-6, err_msg=key
+      )
+
+  def test_single_cadence(self):
+    actual = self._compute_mse(with_fixed_point=False)
+    self.assertMetricsEqual(actual, {'slow': 21 / 16})
+
+  def test_nested_cadences(self):
+    actual = self._compute_mse(with_fixed_point=True)
+    self.assertMetricsEqual(actual, {'slow': 21 / 16, 'fixed_point': 14 / 4})
+
+  def test_include_initial_loss(self):
+    actual = self._compute_mse(with_fixed_point=True, include_initial_loss=True)
+    # Step 0 adds 4 exact predictions to 'slow' and 2 values to 'fixed_point',
+    # whose target is not the value the model is initialized to.
+    self.assertMetricsEqual(actual, {'slow': 21 / 20, 'fixed_point': 18 / 6})
+
+  def test_scale_by_lead_time(self):
+    actual = self._compute_mse(
+        with_fixed_point=True, scale_by=[self._lead_time_scaler(4, 0.0)]
+    )
+    # Step 4 has 13 of the 21 squared errors of 'slow' and 10 of the 14 of
+    # 'fixed_point'.
+    self.assertMetricsEqual(actual, {'slow': 8 / 16, 'fixed_point': 4 / 4})
+
+  def test_scale_by_initial_lead_time(self):
+    actual = self._compute_mse(
+        with_fixed_point=True,
+        include_initial_loss=True,
+        scale_by=[self._lead_time_scaler(0, 0.5)],
+    )
+    # 'slow' has no errors at step 0. The squared errors of 'fixed_point' at
+    # step 0 sum to 4, which the scaler halves.
+    self.assertMetricsEqual(actual, {'slow': 21 / 20, 'fixed_point': 16 / 6})
+
+  def test_flattened_evaluator(self):
+    evaluator = evaluators.FlattenedEvaluator(
+        _mse_evaluator(('ensemble', 'batch', 'k'))
+    )
+    metric_values = self._evaluate(evaluator, with_fixed_point=False)
+    actual = {k: float(v.data) for k, v in metric_values['mse'].items()}
+    self.assertMetricsEqual(actual, {'slow.x': 21 / 16})
+
+  def test_crps_of_identical_members(self):
+    aggregator = aggregation.Aggregator(
+        dims_to_reduce=('ensemble', 'batch', 'k'), weight_by=[]
+    )
+    evaluator = evaluators.NestedEvaluators({
+        'slow': evaluators.Evaluator(
+            metrics={'crps': probabilistic_losses.CRPS()},
+            aggregators={'crps': aggregator},
+        )
+    })
+    metric_values = self._evaluate(evaluator, with_fixed_point=False)
+    actual = float(metric_values['slow']['crps']['x'].data)
+    # The ensemble members are equal, so CRPS is the mean absolute error. The
+    # absolute errors sum to 2, 5, 2 and 2 at steps 2, 4, 6 and 8.
+    self.assertMetricsEqual({'slow': actual}, {'slow': 11 / 16})
+
+  def test_scan_specs_of_other_timestep_raises(self):
+    model = self._make_model()
+    k = model.k_axis
+    timedelta = coordinates.TimeDelta(np.arange(2) * 2 * model.timestep)
+    scan_specs = trainer.make_rollout_scan_specs(
+        {'slow': {'x': cx.coords.compose(timedelta, k)}},
+        {'slow': {'x': k}},
+        2 * model.timestep,
+    )
+    with self.assertRaisesRegex(ValueError, 'does not match'):
+      trainer.compute_rollout_aggregations(
+          model,
+          transforms.Identity(),
+          {},
+          {},
+          cx.field(jax.random.key(0)),
+          [_mse_evaluator(('ensemble', 'batch', 'k'))],
+          scan_specs,
+          batch_axis=cx.SizedAxis('batch', 2),
+          ensemble_axis=cx.SizedAxis('ensemble', 2),
+      )
+
 
 
 if __name__ == '__main__':

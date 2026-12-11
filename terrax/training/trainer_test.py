@@ -722,6 +722,58 @@ class TrainerTest(parameterized.TestCase):
       with self.subTest(name):
         np.testing.assert_allclose(losses[name], losses['base'], rtol=1e-6)
 
+  def test_train_step_loss_matches_compute_rollout_aggregations(self):
+    _, all_data = self.create_model_and_data(multiscale=False)
+    # The data is generated with forcing=10, so that the loss is not zero.
+    model = TestLorenz96(
+        k_axis=cx.LabeledAxis('k', np.arange(8)),
+        dt=0.01,
+        forcing=nnx.Param(jnp.array(8.0)),
+    )
+    rollout_trainer = self._create_single_stage_trainer(
+        model, all_data, self._create_queries_specs(model), 'trainer'
+    )
+    _, _, experiment_state = rollout_trainer.initialize_experiment()
+    train_iter, train_step_fn, _ = (
+        rollout_trainer.build_train_and_eval_iterators(0)
+    )
+    inputs, dynamic_data = next(train_iter)
+    _, trainer_loss = train_step_fn(experiment_state, 0, inputs, dynamic_data)
+
+    [stage] = rollout_trainer.train_schedule.stages
+    batch_axis = rollout_trainer.data_loader.make_batch_axis(
+        stage.batch_size_per_device
+    )
+    ensemble_axis = rollout_trainer.ensemble_axis
+    scan_specs = trainer.make_rollout_scan_specs(
+        stage.inputs_spec, stage.queries_spec, model.timestep
+    )
+    # The model has no random processes, so the values of the keys are unused.
+    rng = cx.field(
+        jax.random.split(
+            jax.random.key(0), (batch_axis.size, ensemble_axis.size)
+        ),
+        batch_axis,
+        ensemble_axis,
+    )
+    (agg_states,) = trainer.compute_rollout_aggregations(
+        model,
+        transforms.Identity(),
+        inputs,
+        dynamic_data,
+        rng,
+        [stage.loss],
+        scan_specs,
+        batch_axis=batch_axis,
+        ensemble_axis=ensemble_axis,
+    )
+    loss = stage.loss.evaluate_total({}, {}, agg_states).data
+
+    self.assertGreater(float(loss), 0.0)
+    # Both values come from the same float32 operations, which may be fused
+    # differently in the compiled train step.
+    np.testing.assert_allclose(trainer_loss, loss, rtol=1e-5)
+
   @parameterized.named_parameters(
       dict(testcase_name='wrap', wrap=True),
       dict(testcase_name='no_wrap', wrap=False),
@@ -1349,6 +1401,143 @@ class TrainerTest(parameterized.TestCase):
     )
     rollout_trainer.run_training()
     self.assertTrue(metrics_saver.metrics)
+
+
+def _mse_evaluator(dims_to_reduce) -> evaluators.Evaluator:
+  aggregator = aggregation.Aggregator(
+      dims_to_reduce=dims_to_reduce, weight_by=[], scale_by=[]
+  )
+  return evaluators.Evaluator(
+      metrics={'mse': deterministic_metrics.MSE()},
+      aggregators={'mse': aggregator},
+  )
+
+
+class ComputeRolloutAggregationsTest(parameterized.TestCase):
+  """Tests `compute_rollout_aggregations` on a model with known dynamics.
+
+  The model adds `[1, -2]` to `x` in every step, so that its state `n` steps
+  after initialization from `x0` is `x0 + n * [1, -2]`. The 'slow' dataset is
+  available every 2 steps and the 'fixed_point' dataset, which observes
+  `x[k=1]`, every 4 steps. All values are small integers, so the expected mean
+  squared errors below are computed by hand.
+
+  Predictions of 'slow' x for the two batch elements are:
+    step 0: [[0, 1], [2, -1]] (initialized from the data)
+    step 2: [[2, -3], [4, -5]]
+    step 4: [[4, -7], [6, -9]]
+  and of 'fixed_point' x: [1, -1] at step 0 and [-7, -9] at step 4.
+  """
+
+  def _compute_mse(
+      self, with_fixed_point: bool, include_initial_loss: bool = False
+  ) -> dict[str, float]:
+    """Returns MSE of `x` over a 4 step rollout for each dataset."""
+    k = cx.LabeledAxis('k', np.arange(2))
+    step_delta = cx.field(np.array([1.0, -2.0], np.float32), k)
+    model = lorenz96.LearnedLorenz96(
+        k_axis=k,
+        dt=0.01,
+        transform=transforms.WrapFn(lambda inputs: {'x_delta': step_delta}),
+    )
+    model.operators['fixed_point'] = (
+        observation_operators.TransformObservationOperator(
+            transforms.Sel({'k': 1})
+        )
+    )
+    batch_axis = cx.SizedAxis('batch', 2)
+    ensemble_axis = cx.SizedAxis('ensemble', 2)
+
+    slow_timedelta = coordinates.TimeDelta(np.arange(3) * 2 * model.timestep)
+    slow_x = np.array(
+        [
+            [[0, 1], [3, -3], [4, -5]],  # errors: [-1, 0] and [0, -2].
+            [[2, -1], [4, -4], [9, -9]],  # errors: [0, -1] and [-3, 0].
+        ],
+        np.float32,
+    )
+    slow_time = jdt.to_datetime(
+        np.datetime64('2000-01-01') + slow_timedelta.deltas
+    )
+    inputs = {
+        'slow': {
+            'x': cx.field(slow_x, batch_axis, slow_timedelta, k),
+            'time': cx.field(slow_time, slow_timedelta).broadcast_like(
+                cx.coords.compose(batch_axis, slow_timedelta)
+            ),
+        }
+    }
+    inputs_spec = {
+        'slow': {
+            'x': cx.coords.compose(slow_timedelta, k),
+            'time': slow_timedelta,
+        }
+    }
+    queries_spec = {'slow': {'x': k}}
+    mse_evaluators = {'slow': _mse_evaluator(('ensemble', 'batch', 'k'))}
+    if with_fixed_point:
+      fixed_point_timedelta = coordinates.TimeDelta(
+          np.arange(2) * 4 * model.timestep
+      )
+      # errors: [-2, 0] at step 0 and [-1, -3] at step 4.
+      fixed_point_x = np.array([[3, -6], [-1, -6]], np.float32)
+      inputs['fixed_point'] = {
+          'x': cx.field(fixed_point_x, batch_axis, fixed_point_timedelta)
+      }
+      inputs_spec['fixed_point'] = {'x': fixed_point_timedelta}
+      queries_spec['fixed_point'] = {'x': cx.Scalar()}
+      mse_evaluators['fixed_point'] = _mse_evaluator(('ensemble', 'batch'))
+    evaluator = evaluators.NestedEvaluators(mse_evaluators)
+    # The model has no random processes, so the values of the keys are unused.
+    rng = cx.field(
+        jax.random.split(jax.random.key(0), (2, 2)), batch_axis, ensemble_axis
+    )
+
+    scan_specs = trainer.make_rollout_scan_specs(
+        inputs_spec, queries_spec, model.timestep
+    )
+    (agg_states,) = trainer.compute_rollout_aggregations(
+        model,
+        transforms.Identity(),
+        inputs,
+        {},
+        rng,
+        [evaluator],
+        scan_specs,
+        batch_axis=batch_axis,
+        ensemble_axis=ensemble_axis,
+        include_initial_loss=include_initial_loss,
+    )
+    metric_values = evaluator.evaluate_metrics({}, {}, agg_states)
+    return {
+        dataset_key: float(values['mse']['x'].data)
+        for dataset_key, values in metric_values.items()
+    }
+
+  def assert_mse_equal(self, actual: dict[str, float], expected):
+    self.assertSameElements(actual, expected)
+    for dataset_key, expected_value in expected.items():
+      # Inputs, predictions and squared errors are integers that are exact in
+      # float32, so only the final division can round.
+      np.testing.assert_allclose(
+          actual[dataset_key], expected_value, rtol=1e-6, err_msg=dataset_key
+      )
+
+  def test_single_cadence(self):
+    actual = self._compute_mse(with_fixed_point=False)
+    # squared errors [1, 0, 0, 1] at step 2 and [0, 4, 9, 0] at step 4.
+    self.assert_mse_equal(actual, {'slow': 15 / 8})
+
+  def test_nested_cadences(self):
+    actual = self._compute_mse(with_fixed_point=True)
+    # 'fixed_point' squared errors [1, 9] at step 4.
+    self.assert_mse_equal(actual, {'slow': 15 / 8, 'fixed_point': 10 / 2})
+
+  def test_include_initial_loss(self):
+    actual = self._compute_mse(with_fixed_point=True, include_initial_loss=True)
+    # Step 0 adds 4 exact predictions to 'slow', and squared errors [4, 0] to
+    # 'fixed_point', whose target is not the value the model is initialized to.
+    self.assert_mse_equal(actual, {'slow': 15 / 12, 'fixed_point': 14 / 4})
 
 
 if __name__ == '__main__':

@@ -447,6 +447,34 @@ def sel_target_timedeltas(inputs: PyTree) -> PyTree:
   return _drop_empty_fields(all_target_td_coords)
 
 
+def time_slice_struct(
+    input_data_specs: PyTree, batch_axis: cx.Coordinate | None
+) -> PyTree:
+  """Returns shape struct of a time slice of data with `input_data_specs`.
+
+  Args:
+    input_data_specs: Nested coordinates of the data, with `timedelta` axes.
+    batch_axis: Axis that is prepended to the coordinates of every entry, or
+      `None` for data without a batch axis.
+
+  Returns:
+    Fields wrapping shape structs, with the coordinates of `input_data_specs`
+    without `timedelta` axes and with `batch_axis` prepended.
+  """
+
+  def infer_data_slice_struct(c):
+    axes = [ax for ax in c.axes if 'timedelta' not in ax.dims]
+    if batch_axis is not None:
+      axes = [batch_axis] + axes
+    return cx.shape_struct_field(cx.coords.compose(*axes))
+
+  return jax.tree.map(
+      infer_data_slice_struct,
+      input_data_specs,
+      is_leaf=cx.is_coord,
+  )
+
+
 def filter_missing_optional(
     specs: dict[
         str, dict[str, cx.Coordinate | data_specs.OptionalSpec[cx.Coordinate]]
@@ -876,18 +904,7 @@ class DataLoader:
   ):
     """Returns shape struct of a time slice of input data."""
     batch_axis = self.make_batch_axis(batch_size_per_device)
-
-    def infer_data_slice_struct(c):
-      axes = [ax for ax in c.axes if 'timedelta' not in ax.dims]
-      if batch_axis is not None:
-        axes = [batch_axis] + axes
-      return cx.shape_struct_field(cx.coords.compose(*axes))
-
-    return jax.tree.map(
-        infer_data_slice_struct,
-        input_data_specs,
-        is_leaf=cx.is_coord,
-    )
+    return time_slice_struct(input_data_specs, batch_axis)
 
   def _read_sharded_fields(
       self, data: dict[str, xarray.Dataset], specs: typing.Pytree

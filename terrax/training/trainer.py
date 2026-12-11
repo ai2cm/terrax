@@ -838,6 +838,635 @@ class RematConfig:
   remat_collect_statistics: bool = False
 
 
+def _nested_steps_and_specs(
+    flat_spec: DataSpec, dt: np.timedelta64
+) -> tuple[tuple[int, ...], tuple[DataSpec, ...]]:
+  """Returns nested steps and specs from `flat_spec` with timedelta coords."""
+  t0 = np.timedelta64(0, 's')
+  nested_specs = scan_utils.nested_scan_specs(flat_spec, dt=dt, ref_t0=t0)  # pyrefly: ignore[bad-argument-type]
+  steps = scan_utils.nested_scan_steps(flat_spec, dt=dt, ref_t0=t0)  # pyrefly: ignore[bad-argument-type]
+  return steps, nested_specs  # pyrefly: ignore[bad-return]
+
+
+@dataclasses.dataclass(frozen=True)
+class RolloutScanSpecs:
+  """Structure of the nested scans in which a rollout is scored.
+
+  Data with different `timedelta` axes is scored in nested scans, see
+  `scan_utils.nested_scan_specs`: the innermost scan advances the model by
+  `timestep`, and after each of its steps a scan observes the model and scores
+  the entries that are available at that cadence. Entries of the tuples below
+  correspond to scans, ordered from the innermost to the outermost.
+
+  Use `make_rollout_scan_specs` to derive these from the specs of the data.
+
+  Attributes:
+    timestep: Timestep of the model, i.e. the step of the innermost scan.
+    queries_spec: Queries spec of the rollout.
+    nested_steps: Number of steps of each scan.
+    nested_queries_specs: Queries spec that is observed in each scan, without
+      `timedelta` axes.
+    nested_data_specs: Coordinates of the data used in each scan, i.e. of the
+      targets and of the fields that are inserted into queries.
+    nested_targets_specs: Coordinates of the targets of each scan.
+  """
+
+  timestep: np.timedelta64
+  queries_spec: data_specs.QueriesSpec
+  nested_steps: tuple[int, ...]
+  nested_queries_specs: tuple[data_specs.QueriesSpec, ...]
+  nested_data_specs: tuple[DataSpec, ...]
+  nested_targets_specs: tuple[DataSpec, ...]
+
+
+def make_rollout_scan_specs(
+    inputs_spec: DataSpec,
+    queries_spec: data_specs.QueriesSpec,
+    timestep: np.timedelta64,
+) -> RolloutScanSpecs:
+  """Returns the structure of nested scans that score a rollout.
+
+  Args:
+    inputs_spec: Coordinates of the data of a rollout, with `timedelta` axes.
+      Entries at `timedelta > 0` that `queries_spec` refers to determine the
+      scans; other entries are ignored.
+    queries_spec: Queries spec of the rollout, without `timedelta` axes and
+      without `OptionalSpec` entries. `RolloutTrainer` additionally wraps fields
+      that are inserted into queries in `typing.Auxiliary`.
+    timestep: Timestep of the model.
+
+  Returns:
+    Specs of the nested scans, see `RolloutScanSpecs`.
+  """
+  rollout_spec = data_loading.sel_target_timedeltas(inputs_spec)
+  # rollout inputs might contain fields that are only used for initialization,
+  # so we keep only targets and fields inserted into queries.
+  rollout_spec = data_loading.select_query_data(rollout_spec, queries_spec)
+  _, nested_data_specs = _nested_steps_and_specs(rollout_spec, timestep)  # pyrefly: ignore[bad-argument-type]
+  targets_spec = data_loading.select_targets(rollout_spec, queries_spec)
+  _, nested_targets_specs = _nested_steps_and_specs(targets_spec, timestep)  # pyrefly: ignore[bad-argument-type]
+  full_queries_spec = _construct_full_queries_spec(  # include timedelta now.
+      rollout_spec, queries_spec  # pyrefly: ignore[bad-argument-type]
+  )
+  nested_steps, nested_timed_queries_specs = _nested_steps_and_specs(
+      full_queries_spec, timestep  # pyrefly: ignore[bad-argument-type]
+  )
+  nested_queries_specs = tuple(
+      data_specs.map_queries_spec(_remove_timedelta, spec)
+      for spec in nested_timed_queries_specs
+  )
+  return RolloutScanSpecs(
+      timestep=timestep,
+      queries_spec=queries_spec,
+      nested_steps=nested_steps,
+      nested_queries_specs=nested_queries_specs,
+      nested_data_specs=nested_data_specs,
+      nested_targets_specs=nested_targets_specs,
+  )
+
+
+def _predictions_and_targets_structs(
+    eb_model: api.Model,
+    process_obs: nnx.Module,
+    data_slice_struct: PyTree,
+    queries_spec: data_specs.QueriesSpec,
+) -> tuple[PyTree, PyTree]:
+  """Returns shape structs for predictions and targets for aggregators."""
+  target_slice_struct = data_loading.select_targets(
+      data_slice_struct, queries_spec
+  )
+  process_fn = lambda proc_module, target_slice: proc_module(target_slice)
+  target_struct = nnx.eval_shape(process_fn, process_obs, target_slice_struct)
+  queries_struct = data_specs.construct_query(data_slice_struct, queries_spec)
+  dummy_observe = lambda model, proc_module, q: proc_module(model.observe(q))
+  prediction_struct = nnx.eval_shape(
+      dummy_observe, eb_model, process_obs, queries_struct
+  )
+  return prediction_struct, target_struct
+
+
+def _initialize_vectorized_model(
+    model: api.Model,
+    rng: PyTree,
+    init_slice: PyTree,
+    dynamic_data: PyTree,
+    batch_axis: cx.SizedAxis,
+    ensemble_axis: cx.SizedAxis,
+) -> api.Model:
+  """Initializes a vectorized model for a rollout."""
+  b_model = model.to_vectorized({
+      typing.SimulationVariable: batch_axis,
+      typing.DynamicInput: batch_axis,
+  })
+  b_model.update_dynamic_inputs(dynamic_data)
+  eb_model = b_model.to_vectorized({typing.SimulationVariable: ensemble_axis})
+  eb_model.initialize_random_processes(rng)
+  eb_model.assimilate(init_slice)
+  return eb_model
+
+
+def _get_step_observe_process_fns(
+    training_mesh: parallelism.Mesh, remat_config: RematConfig
+):
+  """Returns inner step and observe functions with checkpointing policies."""
+
+  def step_fn(model: api.Model) -> None:
+    model.advance()
+    model_state = nnx.state(model, typing.SimulationVariable)
+    model_state = training_mesh.with_sharding_constraint(
+        model_state, 'horizontal'
+    )
+    add_name = lambda x: checkpoint_name(x, 'sim_state')
+    model_state = jax.tree.map(add_name, model_state)
+    nnx.update(model, model_state)
+
+  def observe_fn(model: api.Model, queries: typing.Queries):
+    predictions = model.observe(queries)
+    data_specs.validate_observation(queries, predictions)
+    predictions = training_mesh.with_sharding_constraint(
+        predictions, 'horizontal'
+    )
+    add_name = lambda x: checkpoint_name(x, 'predictions')
+    predictions = jax.tree.map(add_name, predictions)
+    return predictions
+
+  def process_fn(process_module: nnx.Module, inputs: dict[str, cx.Field]):
+    processed = process_module(inputs)
+    add_name = lambda x: checkpoint_name(x, 'processed')
+    processed = jax.tree.map(add_name, processed)
+    return processed
+
+  if remat_config.step_policy == 'offload':
+    step_policy = cp.save_and_offload_only_these_names(
+        names_which_can_be_saved=[],  # No values stored on device.
+        names_which_can_be_offloaded=['sim_state'],  # Simulation state.
+        offload_src='device',  # Move from device memory.
+        offload_dst='pinned_host',  # To pinned host memory.
+    )
+  else:
+    step_policy = None
+
+  if remat_config.observe_policy == 'offload':
+    obs_policy = cp.save_and_offload_only_these_names(
+        names_which_can_be_saved=[],  # No values stored on device.
+        names_which_can_be_offloaded=['predictions'],  # Predictions.
+        offload_src='device',  # Move from device memory.
+        offload_dst='pinned_host',  # To pinned host memory.
+    )
+  else:
+    obs_policy = None
+
+  if remat_config.process_policy == 'offload':
+    process_policy = cp.save_and_offload_only_these_names(
+        names_which_can_be_saved=[],  # No values stored on device.
+        names_which_can_be_offloaded=['processed'],  # Procsess outputs.
+        offload_src='device',  # Move from device memory.
+        offload_dst='pinned_host',  # To pinned host memory.
+    )
+  else:
+    process_policy = None
+
+  prevent_cse = False
+  if remat_config.step_policy is not None:
+    step_fn = nnx.remat(step_fn, prevent_cse=prevent_cse, policy=step_policy)
+
+  if remat_config.observe_policy is not None:
+    observe_fn = nnx.remat(
+        observe_fn, prevent_cse=prevent_cse, policy=obs_policy
+    )
+
+  if remat_config.process_policy is not None:
+    process_fn = nnx.remat(
+        process_fn, prevent_cse=prevent_cse, policy=process_policy
+    )
+  return step_fn, observe_fn, process_fn
+
+
+def _create_initial_nested_agg_states(
+    evaluator: EvaluatorLike,
+    model: api.Model,
+    process_obs: nnx.Module,
+    nested_specs: tuple[
+        DataSpec, ...
+    ],  # rollout specs, right? in principle don't need input timedelta here.
+    nested_queries_spec: tuple[data_specs.QueriesSpec, ...],
+    batch_axis: cx.Coordinate | None,
+) -> tuple[aggregation.AggregationState, ...]:
+  """Creates a tuple of initial aggregation states for each nested level."""
+  initial_nested_agg_states = []
+  for input_spec, query_spec in zip(nested_specs, nested_queries_spec):
+    time_slice_struct = data_loading.time_slice_struct(
+        input_spec, batch_axis
+    )  # these are cx.Fields wrapping shaped dtypes.
+    prediction_struct, target_struct = _predictions_and_targets_structs(
+        model, process_obs, time_slice_struct, query_spec
+    )
+    # TODO(dkochkov): Update evaluators to drop the if condition below.
+    initial_nested_agg_states.append(
+        evaluator.zeros_aggregation_states(prediction_struct, target_struct)
+        if prediction_struct and target_struct
+        else {}
+    )
+  return tuple(initial_nested_agg_states)
+
+
+def _compute_initial_observation_agg_states(
+    model: api.Model,
+    process_obs: nnx.Module,
+    init_slice: PyTree,
+    nested_queries_specs: tuple[data_specs.QueriesSpec, ...],
+    nested_evaluators_groups: tuple[tuple[EvaluatorLike, ...], ...],
+    init_agg_states_seq: tuple[tuple[aggregation.AggregationState, ...], ...],
+    observe_fn: Callable[..., PyTree],
+    process_fn: Callable[..., PyTree],
+    run_evaluator_fn: Callable[..., aggregation.AggregationState],
+    combine_agg_states_fn: Callable[..., aggregation.AggregationState],
+    training_mesh: parallelism.Mesh,
+) -> tuple[tuple[aggregation.AggregationState, ...], ...]:
+  """Computes t=0 aggregation states by observing the model at initialization.
+
+  After assimilation, the model state represents t=0. This function calls
+  observe with queries constructed from the t=0 data, evaluates the
+  predictions against t=0 targets, and seeds the initial aggregation states
+  with these contributions. This allows accounting for t=0 predictions which
+  are otherwise not evaluated due to the nested scan structure.
+
+  Args:
+    model: The model after assimilation at t=0.
+    process_obs: The observation processing module.
+    init_slice: The t=0 data slice (from _prepare_inputs_and_targets).
+    nested_queries_specs: Tuple of queries specifications for each nesting
+      level (without TimeDelta).
+    nested_evaluators_groups: Tuple of tuples of evaluators for each nesting
+      level, with one tuple per evaluator group (e.g., loss, metrics).
+    init_agg_states_seq: Tuple of initial aggregation state tuples,
+      one per evaluator group, each containing one state per nesting level.
+    observe_fn: Function to call model.observe with.
+    process_fn: Function to process observations/targets.
+    run_evaluator_fn: A callable that computes aggregations.
+    combine_agg_states_fn: A callable that combines aggregation states.
+    training_mesh: The parallelism mesh used for sharding constraints.
+
+  Returns:
+    Updated init_agg_states_seq with t=0 contributions added to each
+    nesting level's aggregation state.
+  """
+  # Remove the timedelta dimension from t=0 data by selecting the
+  # timedelta=0 entry from init_slice and squeezing it out.
+  def _squeeze_timedelta(field: cx.Field) -> cx.Field:
+    if 'timedelta' in field.axes:
+      field = data_loading.sel_timedelta_fields(field, np.timedelta64(0, 's'))
+      return field.isel(timedelta=0)
+    return field
+
+  # Compute t=0 predictions and evaluator updates per nesting level.
+  # Each level has its own query_spec covering different variables.
+  updated_agg_states_seq = [list(states) for states in init_agg_states_seq]
+  for level, query_spec in enumerate(nested_queries_specs):
+    # Filter init_slice to this level's variables and squeeze timedelta.
+    t0_targets = data_loading.select_query_data(init_slice, query_spec)
+    if not jax.tree.leaves(t0_targets):
+      continue
+    t0_targets = jax.tree.map(
+        _squeeze_timedelta, t0_targets, is_leaf=cx.is_field
+    )
+
+    # Construct queries and compute predictions for this level.
+    queries = data_specs.construct_query(t0_targets, query_spec)
+    targets_only = data_loading.select_targets(t0_targets, query_spec)
+    prediction = process_fn(process_obs, observe_fn(model, queries))
+    prediction = training_mesh.with_sharding_constraint(
+        prediction, 'horizontal'
+    )
+    target = process_fn(process_obs, targets_only)
+    target = training_mesh.with_sharding_constraint(target, 'horizontal')
+
+    # Update this level's aggregation state for each evaluator group.
+    for group_idx, group_evaluators in enumerate(nested_evaluators_groups):
+      evaluator = group_evaluators[level]
+      if evaluator is not None:
+        agg_update = run_evaluator_fn(evaluator, prediction, target)
+        updated_agg_states_seq[group_idx][level] = combine_agg_states_fn(
+            updated_agg_states_seq[group_idx][level], agg_update
+        )
+
+  return tuple(tuple(states) for states in updated_agg_states_seq)
+
+
+def _recursive_scan(
+    collect_inner: Callable[..., Any],
+    in_axes: Any,
+    out_axes: Any,
+    nest_level: int,
+    nested_steps: tuple[int, ...],
+    nested_queries_spec: tuple[data_specs.QueriesSpec, ...],
+    retrieve_fns: tuple[Callable[[int], PyTree], ...] | None,
+    observe_fn: Callable[..., PyTree],
+    process_fn: Callable[..., PyTree],
+    run_evaluator_fn: Callable[..., aggregation.AggregationState],
+    combine_agg_states_fn: Callable[..., aggregation.AggregationState],
+    training_mesh: parallelism.Mesh,
+    batch_axis: cx.Coordinate | None,
+    remat_collect_statistics: bool,
+) -> Callable[..., Any]:
+  """Recursively builds a nested scan function for collecting stats."""
+  if nest_level == len(nested_steps):
+    return collect_inner
+
+  length = nested_steps[nest_level]
+  query_spec = nested_queries_spec[nest_level]
+
+  def _collect_stats(
+      carry, model, process_obs, loaded_targets_slice, evaluators_tuple
+  ):
+    # Unpack carry: idx, then tuple of agg_state one per evaluator.
+    step_idx, agg_states_tuple = carry
+
+    # Extracting arguments for `fn` by separating current level values for
+    # arguments that capture nesting: agg_states, targets, each evaluator tpl.
+    inner_scan_aggs_tuple = tuple(states[:-1] for states in agg_states_tuple)
+    inner_scan_targets = (
+        loaded_targets_slice[:-1] if loaded_targets_slice else ()
+    )
+    inner_scan_evaluators = tuple(
+        evaluators[:-1] for evaluators in evaluators_tuple
+    )
+
+    # Invariant signature: (carry, model, targets, evaluators)
+    step_idx, inner_scan_agg_results = collect_inner(
+        (step_idx, inner_scan_aggs_tuple),
+        model,
+        process_obs,
+        inner_scan_targets,
+        inner_scan_evaluators,
+    )  # step index is incremented at the lowest level.
+
+    # Compute aggregation updates for the step at current level of nesting.
+    current_level_agg_states = tuple(x[-1] for x in agg_states_tuple)
+    current_level_evaluators = tuple(x[-1] for x in evaluators_tuple)
+    current_level_targets = (
+        loaded_targets_slice[-1] if loaded_targets_slice else None
+    )
+    retrieve_fn = retrieve_fns[nest_level] if retrieve_fns else None
+
+    updated_current_level_aggs = _compute_aggregation(
+        step_idx=step_idx,
+        model=model,
+        current_agg_states=current_level_agg_states,
+        evaluator_slices=current_level_evaluators,
+        loaded_targets_slice=current_level_targets,
+        retrieve_fn=retrieve_fn,
+        query_spec=query_spec,
+        observe_fn=observe_fn,
+        process_fn=process_fn,
+        process_obs=process_obs,
+        run_evaluator_fn=run_evaluator_fn,
+        combine_agg_states_fn=combine_agg_states_fn,
+        training_mesh=training_mesh,
+        batch_axis=batch_axis,  # pyrefly: ignore[bad-argument-type]
+    )
+
+    # Combine inner and current agg states.
+    combined_agg_states = []
+    for inner_agg_states, agg_state in zip(
+        inner_scan_agg_results, updated_current_level_aggs
+    ):
+      combined_agg_states.append(tuple([*inner_agg_states, agg_state]))
+
+    return (step_idx, tuple(combined_agg_states))
+
+  if remat_collect_statistics:
+    # TODO(dkochkov): Consider adding more granular control for this remat.
+    _collect_stats = nnx.remat(_collect_stats)
+
+  collect_stats_scan = nnx.scan(
+      _collect_stats, length=length, in_axes=in_axes, out_axes=out_axes
+  )
+  return _recursive_scan(
+      collect_stats_scan,
+      in_axes,
+      out_axes,
+      nest_level + 1,
+      nested_steps,
+      nested_queries_spec,
+      retrieve_fns,
+      observe_fn,
+      process_fn,
+      run_evaluator_fn,
+      combine_agg_states_fn,
+      training_mesh,
+      batch_axis,
+      remat_collect_statistics,
+  )
+
+
+def compute_rollout_aggregations(
+    model: api.Model,
+    process_observations: nnx.Module,
+    inputs: PyTree,
+    dynamic_inputs: PyTree,
+    rng: cx.Field,
+    evaluators_seq: Sequence[EvaluatorLike],
+    scan_specs: RolloutScanSpecs,
+    *,
+    batch_axis: cx.SizedAxis,
+    ensemble_axis: cx.SizedAxis,
+    mesh: parallelism.Mesh | None = None,
+    remat_config: RematConfig = RematConfig(),
+    include_initial_loss: bool = False,
+    constrain_state_sharding: bool = False,
+    compute_on_host: bool = False,
+    retrieve_fns: tuple[Callable[[int], PyTree], ...] | None = None,
+) -> tuple[dict[str, dict[str, aggregation.AggregationState]], ...]:
+  """Returns aggregation states of evaluators over an ensemble rollout.
+
+  This is the computation that `RolloutTrainer` differentiates in a training
+  step and runs in an evaluation step. A copy of `model` is vectorized over
+  `batch_axis` and `ensemble_axis`, initialized from the entries of `inputs` at
+  `timedelta <= 0` and advanced through the nested scans described by
+  `scan_specs`. After the steps of each scan the model is observed, and each
+  evaluator scores the processed observations against the processed data at
+  that lead time. The aggregation states of all lead times are added up.
+
+  Evaluators receive `timedelta` and `times` context fields with the lead time
+  of the scored observations, see `create_nested_evaluators`.
+
+  The function can be called within `jax.jit` and differentiated with respect
+  to the variables of `model` and `process_observations`. As with other `nnx`
+  transforms, modules must then be created or merged within the same trace.
+
+  Example of a loss of an ensemble forecast:
+
+    scan_specs = make_rollout_scan_specs(
+        inputs_spec, queries_spec, model.timestep
+    )
+    (agg_states,) = compute_rollout_aggregations(
+        model, process_observations, inputs, dynamic_inputs, rng, [loss],
+        scan_specs, batch_axis=batch_axis, ensemble_axis=ensemble_axis,
+    )
+    loss_value = loss.evaluate_total({}, {}, agg_states).data
+
+  Args:
+    model: Model to roll out. The rollout runs on a copy of the model that is
+      vectorized over `batch_axis` and `ensemble_axis`, so the simulation state
+      of `model` is not modified.
+    process_observations: Module that is applied to observations and to targets
+      before they are passed to the evaluators, e.g. `transforms.Identity()`.
+    inputs: Data of the rollout as loaded by `data_loading.DataLoader`: fields
+      keyed by dataset key and variable name with `batch_axis` and `timedelta`
+      axes. Entries at `timedelta > 0` are used as targets and inserted into
+      queries. If `retrieve_fns` is set, only the entries at `timedelta <= 0`.
+    dynamic_inputs: Dynamic inputs of the model over the rollout, with
+      `batch_axis`.
+    rng: Random keys for the random processes of the model, with `batch_axis`
+      and `ensemble_axis`.
+    evaluators_seq: Evaluators to aggregate, e.g. a loss and metrics.
+    scan_specs: Structure of the nested scans of the rollout, as returned by
+      `make_rollout_scan_specs` for the specs of `inputs`.
+    batch_axis: Batch axis of `inputs`, `dynamic_inputs` and `rng`.
+    ensemble_axis: Axis of the ensemble members of each batch element.
+    mesh: Parallelism mesh whose 'horizontal' partition schema constrains the
+      sharding of the simulation state, predictions and targets. Defaults to a
+      mesh that applies no constraints.
+    remat_config: Rematerialization of the rollout in the backward pass.
+    include_initial_loss: Whether to also score the model at `timedelta == 0`,
+      i.e. right after initialization. Requires a `timedelta == 0` entry in
+      `inputs` for all variables used in queries, and is not supported
+      together with `retrieve_fns`.
+    constrain_state_sharding: Whether to additionally constrain the sharding of
+      the simulation state after initialization and after every model step,
+      outside of the rematerialized step function.
+    compute_on_host: Whether to evaluate and combine aggregation states on the
+      host rather than on the device.
+    retrieve_fns: Functions for each scan that return the data of that scan at
+      a given step index via a callback, instead of taking it from `inputs`.
+
+  Returns:
+    Aggregation states for each evaluator in `evaluators_seq`, summed over the
+    lead times of the rollout and keyed as returned by `evaluate` of the
+    evaluator.
+  """
+  if include_initial_loss and retrieve_fns is not None:
+    raise NotImplementedError(
+        'include_initial_loss is not yet supported with retrieve_fns.'
+    )
+  init_slice, loaded_targets = _prepare_inputs_and_targets(
+      inputs,
+      scan_specs.timestep,
+      retrieve_fns,
+      scan_specs.queries_spec,
+      batch_axis,
+  )
+  if mesh is None:
+    mesh = parallelism.Mesh()
+  run_evaluator_fn = _maybe_on_host(_run_evaluator, compute_on_host)
+  combine_agg_states_fn = _maybe_on_host(_combine_agg_states, compute_on_host)
+  step_fn, observe_fn, process_fn = _get_step_observe_process_fns(
+      mesh, remat_config
+  )
+  model_state_scan_axes = nnx.StateAxes(
+      {typing.SimulationVariable: nnx.Carry, ...: None}
+  )
+
+  # Initializing the model state.
+  eb_model = _initialize_vectorized_model(
+      model, rng, init_slice, dynamic_inputs, batch_axis, ensemble_axis
+  )
+  if constrain_state_sharding:
+    eb_model_state = nnx.state(eb_model, typing.SimulationVariable)
+    eb_model_state = mesh.with_sharding_constraint(eb_model_state, 'horizontal')
+    nnx.update(eb_model, eb_model_state)
+
+  nested_evaluators_groups, agg_states_seq = [], []
+  for evaluator in evaluators_seq:
+    nested_evaluators_groups.append(
+        create_nested_evaluators(
+            evaluator, scan_specs.nested_targets_specs, scan_specs.timestep
+        )
+    )
+    agg_states_seq.append(
+        _create_initial_nested_agg_states(
+            evaluator,
+            eb_model,
+            process_observations,
+            scan_specs.nested_data_specs,
+            scan_specs.nested_queries_specs,
+            batch_axis,
+        )
+    )
+  nested_evaluators_groups = tuple(nested_evaluators_groups)
+  agg_states_seq = tuple(agg_states_seq)
+
+  if include_initial_loss:
+    initial_evaluators_groups = tuple(
+        create_initial_evaluators_from_nested(evs)
+        for evs in nested_evaluators_groups
+    )
+    agg_states_seq = _compute_initial_observation_agg_states(
+        model=eb_model,
+        process_obs=process_observations,
+        init_slice=init_slice,
+        nested_queries_specs=scan_specs.nested_queries_specs,
+        nested_evaluators_groups=initial_evaluators_groups,
+        init_agg_states_seq=agg_states_seq,
+        observe_fn=observe_fn,
+        process_fn=process_fn,
+        run_evaluator_fn=run_evaluator_fn,
+        combine_agg_states_fn=combine_agg_states_fn,
+        training_mesh=mesh,
+    )
+
+  def collect_statistics_step(
+      carry,
+      model,
+      process_obs,
+      loaded_targets_slice,
+      evaluators_tuple,
+  ) -> tuple[int, tuple[NestedAggStates, ...]]:
+    del evaluators_tuple, loaded_targets_slice, process_obs
+    idx, agg_states_tuples_seq = carry  # aggs here are empty tuples.
+    step_fn(model)  # advances model by 1 step.
+    if constrain_state_sharding:
+      model_state = nnx.state(model, typing.SimulationVariable)
+      model_state = mesh.with_sharding_constraint(model_state, 'horizontal')
+      nnx.update(model, model_state)
+    return (idx + 1, agg_states_tuples_seq)
+
+  scan_fn = _recursive_scan(
+      collect_statistics_step,
+      in_axes=(nnx.Carry, model_state_scan_axes, None, 1, 0),
+      out_axes=nnx.Carry,
+      nest_level=0,
+      nested_steps=scan_specs.nested_steps,
+      nested_queries_spec=scan_specs.nested_queries_specs,
+      retrieve_fns=retrieve_fns,
+      observe_fn=observe_fn,
+      process_fn=process_fn,
+      run_evaluator_fn=run_evaluator_fn,
+      combine_agg_states_fn=combine_agg_states_fn,
+      training_mesh=mesh,
+      batch_axis=batch_axis,
+      remat_collect_statistics=remat_config.remat_collect_statistics,
+  )
+
+  _, agg_states_tuples_seq = scan_fn(
+      (0, agg_states_seq),
+      eb_model,
+      process_observations,
+      (
+          loaded_targets
+          if loaded_targets
+          else (None,) * len(scan_specs.nested_steps)
+      ),
+      nested_evaluators_groups,
+  )
+  # Flatten aggregation states from all levels.
+  return tuple(
+      functools.reduce(_merge_agg_states, agg_states_tuple, {})
+      for agg_states_tuple in agg_states_tuples_seq
+  )
+
+
 @dataclasses.dataclass
 class RolloutTrainer:
   """Trainer logic for rollout experiment."""
@@ -1019,11 +1648,7 @@ class RolloutTrainer:
       self, flat_spec: DataSpec
   ) -> tuple[tuple[int, ...], tuple[DataSpec, ...]]:
     """Returns nested steps and specs from `flat_spec` with timedelta coords."""
-    dt = self.model.timestep
-    t0 = np.timedelta64(0, 's')
-    nested_specs = scan_utils.nested_scan_specs(flat_spec, dt=dt, ref_t0=t0)  # pyrefly: ignore[bad-argument-type]
-    steps = scan_utils.nested_scan_steps(flat_spec, dt=dt, ref_t0=t0)  # pyrefly: ignore[bad-argument-type]
-    return steps, nested_specs  # pyrefly: ignore[bad-return]
+    return _nested_steps_and_specs(flat_spec, self.model.timestep)
 
   def _setup_callbacks(
       self, stage: EvalSchema | TrainStage
@@ -1199,332 +1824,6 @@ class RolloutTrainer:
 
     return init()
 
-  def _predictions_and_targets_structs(
-      self,
-      eb_model: api.Model,
-      process_obs: nnx.Module,
-      data_slice_struct: PyTree,
-      queries_spec: data_specs.QueriesSpec,
-  ) -> tuple[PyTree, PyTree]:
-    """Returns shape structs for predictions and targets for aggregators."""
-    target_slice_struct = data_loading.select_targets(
-        data_slice_struct, queries_spec
-    )
-    process_fn = lambda proc_module, target_slice: proc_module(target_slice)
-    target_struct = nnx.eval_shape(process_fn, process_obs, target_slice_struct)
-    queries_struct = data_specs.construct_query(data_slice_struct, queries_spec)
-    dummy_observe = lambda model, proc_module, q: proc_module(model.observe(q))
-    prediction_struct = nnx.eval_shape(
-        dummy_observe, eb_model, process_obs, queries_struct
-    )
-    return prediction_struct, target_struct
-
-  def _initialize_vectorized_model(
-      self,
-      model: api.Model,
-      rng: PyTree,
-      init_slice: PyTree,
-      dynamic_data: PyTree,
-      batch_axis: cx.SizedAxis,
-      ensemble_axis: cx.SizedAxis,
-  ) -> api.Model:
-    """Initializes a vectorized model for a rollout."""
-    b_model = model.to_vectorized({
-        typing.SimulationVariable: batch_axis,
-        typing.DynamicInput: batch_axis,
-    })
-    b_model.update_dynamic_inputs(dynamic_data)
-    eb_model = b_model.to_vectorized({typing.SimulationVariable: ensemble_axis})
-    eb_model.initialize_random_processes(rng)
-    eb_model.assimilate(init_slice)
-    return eb_model
-
-  def _get_step_observe_process_fns(self):
-    """Returns inner step and observe functions with checkpointing policies."""
-
-    def step_fn(model: api.Model) -> None:
-      model.advance()
-      model_state = nnx.state(model, typing.SimulationVariable)
-      model_state = self.training_mesh.with_sharding_constraint(
-          model_state, 'horizontal'
-      )
-      add_name = lambda x: checkpoint_name(x, 'sim_state')
-      model_state = jax.tree.map(add_name, model_state)
-      nnx.update(model, model_state)
-
-    def observe_fn(model: api.Model, queries: typing.Queries):
-      predictions = model.observe(queries)
-      data_specs.validate_observation(queries, predictions)
-      predictions = self.training_mesh.with_sharding_constraint(
-          predictions, 'horizontal'
-      )
-      add_name = lambda x: checkpoint_name(x, 'predictions')
-      predictions = jax.tree.map(add_name, predictions)
-      return predictions
-
-    def process_fn(process_module: nnx.Module, inputs: dict[str, cx.Field]):
-      processed = process_module(inputs)
-      add_name = lambda x: checkpoint_name(x, 'processed')
-      processed = jax.tree.map(add_name, processed)
-      return processed
-
-    if self.remat_config.step_policy == 'offload':
-      step_policy = cp.save_and_offload_only_these_names(
-          names_which_can_be_saved=[],  # No values stored on device.
-          names_which_can_be_offloaded=['sim_state'],  # Simulation state.
-          offload_src='device',  # Move from device memory.
-          offload_dst='pinned_host',  # To pinned host memory.
-      )
-    else:
-      step_policy = None
-
-    if self.remat_config.observe_policy == 'offload':
-      obs_policy = cp.save_and_offload_only_these_names(
-          names_which_can_be_saved=[],  # No values stored on device.
-          names_which_can_be_offloaded=['predictions'],  # Predictions.
-          offload_src='device',  # Move from device memory.
-          offload_dst='pinned_host',  # To pinned host memory.
-      )
-    else:
-      obs_policy = None
-
-    if self.remat_config.process_policy == 'offload':
-      process_policy = cp.save_and_offload_only_these_names(
-          names_which_can_be_saved=[],  # No values stored on device.
-          names_which_can_be_offloaded=['processed'],  # Procsess outputs.
-          offload_src='device',  # Move from device memory.
-          offload_dst='pinned_host',  # To pinned host memory.
-      )
-    else:
-      process_policy = None
-
-    prevent_cse = False
-    if self.remat_config.step_policy is not None:
-      step_fn = nnx.remat(step_fn, prevent_cse=prevent_cse, policy=step_policy)
-
-    if self.remat_config.observe_policy is not None:
-      observe_fn = nnx.remat(
-          observe_fn, prevent_cse=prevent_cse, policy=obs_policy
-      )
-
-    if self.remat_config.process_policy is not None:
-      process_fn = nnx.remat(
-          process_fn, prevent_cse=prevent_cse, policy=process_policy
-      )
-    return step_fn, observe_fn, process_fn
-
-  def _create_initial_nested_agg_states(
-      self,
-      evaluator: EvaluatorLike,
-      model: api.Model,
-      process_obs: nnx.Module,
-      nested_specs: tuple[
-          DataSpec, ...
-      ],  # rollout specs, right? in principle don't need input timedelta here.
-      nested_queries_spec: tuple[data_specs.QueriesSpec, ...],
-      batch_size_per_device: int | None,
-  ) -> tuple[aggregation.AggregationState, ...]:
-    """Creates a tuple of initial aggregation states for each nested level."""
-    initial_nested_agg_states = []
-    for input_spec, query_spec in zip(nested_specs, nested_queries_spec):
-      time_slice_struct = self.data_loader.data_slice_struct(
-          input_spec, batch_size_per_device
-      )  # these are cx.Fields wrapping shaped dtypes.
-      prediction_struct, target_struct = self._predictions_and_targets_structs(
-          model, process_obs, time_slice_struct, query_spec
-      )
-      # TODO(dkochkov): Update evaluators to drop the if condition below.
-      initial_nested_agg_states.append(
-          evaluator.zeros_aggregation_states(prediction_struct, target_struct)
-          if prediction_struct and target_struct
-          else {}
-      )
-    return tuple(initial_nested_agg_states)
-
-  def _compute_initial_observation_agg_states(
-      self,
-      model: api.Model,
-      process_obs: nnx.Module,
-      init_slice: PyTree,
-      nested_queries_specs: tuple[data_specs.QueriesSpec, ...],
-      nested_evaluators_groups: tuple[tuple[EvaluatorLike, ...], ...],
-      init_agg_states_seq: tuple[tuple[aggregation.AggregationState, ...], ...],
-      observe_fn: Callable[..., PyTree],
-      process_fn: Callable[..., PyTree],
-  ) -> tuple[tuple[aggregation.AggregationState, ...], ...]:
-    """Computes t=0 aggregation states by observing the model at initialization.
-
-    After assimilation, the model state represents t=0. This method calls
-    observe with queries constructed from the t=0 data, evaluates the
-    predictions against t=0 targets, and seeds the initial aggregation states
-    with these contributions. This allows accounting for t=0 predictions which
-    are otherwise not evaluated due to the nested scan structure.
-
-    Args:
-      model: The model after assimilation at t=0.
-      process_obs: The observation processing module.
-      init_slice: The t=0 data slice (from _prepare_inputs_and_targets).
-      nested_queries_specs: Tuple of queries specifications for each nesting
-        level (without TimeDelta).
-      nested_evaluators_groups: Tuple of tuples of evaluators for each nesting
-        level, with one tuple per evaluator group (e.g., loss, metrics).
-      init_agg_states_seq: Tuple of initial aggregation state tuples,
-        one per evaluator group, each containing one state per nesting level.
-      observe_fn: Function to call model.observe with.
-      process_fn: Function to process observations/targets.
-
-    Returns:
-      Updated init_agg_states_seq with t=0 contributions added to each
-      nesting level's aggregation state.
-    """
-    # Remove the timedelta dimension from t=0 data by selecting the
-    # timedelta=0 entry from init_slice and squeezing it out.
-    def _squeeze_timedelta(field: cx.Field) -> cx.Field:
-      if 'timedelta' in field.axes:
-        field = data_loading.sel_timedelta_fields(
-            field, np.timedelta64(0, 's')
-        )
-        return field.isel(timedelta=0)
-      return field
-
-    # Compute t=0 predictions and evaluator updates per nesting level.
-    # Each level has its own query_spec covering different variables.
-    updated_agg_states_seq = [list(states) for states in init_agg_states_seq]
-    for level, query_spec in enumerate(nested_queries_specs):
-      # Filter init_slice to this level's variables and squeeze timedelta.
-      t0_targets = data_loading.select_query_data(init_slice, query_spec)
-      if not jax.tree.leaves(t0_targets):
-        continue
-      t0_targets = jax.tree.map(
-          _squeeze_timedelta, t0_targets, is_leaf=cx.is_field
-      )
-
-      # Construct queries and compute predictions for this level.
-      queries = data_specs.construct_query(t0_targets, query_spec)
-      targets_only = data_loading.select_targets(t0_targets, query_spec)
-      prediction = process_fn(process_obs, observe_fn(model, queries))
-      prediction = self.training_mesh.with_sharding_constraint(
-          prediction, 'horizontal'
-      )
-      target = process_fn(process_obs, targets_only)
-      target = self.training_mesh.with_sharding_constraint(target, 'horizontal')
-
-      # Update this level's aggregation state for each evaluator group.
-      for group_idx, group_evaluators in enumerate(nested_evaluators_groups):
-        evaluator = group_evaluators[level]
-        if evaluator is not None:
-          agg_update = self.run_evaluator(evaluator, prediction, target)
-          updated_agg_states_seq[group_idx][level] = self.combine_agg_states(
-              updated_agg_states_seq[group_idx][level], agg_update
-          )
-
-    return tuple(tuple(states) for states in updated_agg_states_seq)
-
-  def _recursive_scan(
-      self,
-      collect_inner: Callable[..., Any],
-      in_axes: Any,
-      out_axes: Any,
-      nest_level: int,
-      nested_steps: tuple[int, ...],
-      nested_queries_spec: tuple[data_specs.QueriesSpec, ...],
-      retrieve_fns: tuple[Callable[[int], PyTree], ...] | None,
-      nested_evaluators_groups: tuple[tuple[EvaluatorLike, ...], ...],
-      nested_targets: tuple[PyTree, ...] | None,
-      observe_fn: Callable[..., PyTree],
-      process_fn: Callable[..., PyTree],
-      process_obs: nnx.Module,
-      batch_axis: cx.Coordinate | None,
-  ) -> Callable[..., Any]:
-    """Recursively builds a nested scan function for collecting stats."""
-    if nest_level == len(nested_steps):
-      return collect_inner
-
-    length = nested_steps[nest_level]
-    query_spec = nested_queries_spec[nest_level]
-
-    def _collect_stats(
-        carry, model, process_obs, loaded_targets_slice, evaluators_tuple
-    ):
-      # Unpack carry: idx, then tuple of agg_state one per evaluator.
-      step_idx, agg_states_tuple = carry
-
-      # Extracting arguments for `fn` by separating current level values for
-      # arguments that capture nesting: agg_states, targets, each evaluator tpl.
-      inner_scan_aggs_tuple = tuple(states[:-1] for states in agg_states_tuple)
-      inner_scan_targets = (
-          loaded_targets_slice[:-1] if loaded_targets_slice else ()
-      )
-      inner_scan_evaluators = tuple(
-          evaluators[:-1] for evaluators in evaluators_tuple
-      )
-
-      # Invariant signature: (carry, model, targets, evaluators)
-      step_idx, inner_scan_agg_results = collect_inner(
-          (step_idx, inner_scan_aggs_tuple),
-          model,
-          process_obs,
-          inner_scan_targets,
-          inner_scan_evaluators,
-      )  # step index is incremented at the lowest level.
-
-      # Compute aggregation updates for the step at current level of nesting.
-      current_level_agg_states = tuple(x[-1] for x in agg_states_tuple)
-      current_level_evaluators = tuple(x[-1] for x in evaluators_tuple)
-      current_level_targets = (
-          loaded_targets_slice[-1] if loaded_targets_slice else None
-      )
-      retrieve_fn = retrieve_fns[nest_level] if retrieve_fns else None
-
-      updated_current_level_aggs = _compute_aggregation(
-          step_idx=step_idx,
-          model=model,
-          current_agg_states=current_level_agg_states,
-          evaluator_slices=current_level_evaluators,
-          loaded_targets_slice=current_level_targets,
-          retrieve_fn=retrieve_fn,
-          query_spec=query_spec,
-          observe_fn=observe_fn,
-          process_fn=process_fn,
-          process_obs=process_obs,
-          run_evaluator_fn=self.run_evaluator,
-          combine_agg_states_fn=self.combine_agg_states,
-          training_mesh=self.training_mesh,
-          batch_axis=batch_axis,  # pyrefly: ignore[bad-argument-type]
-      )
-
-      # Combine inner and current agg states.
-      combined_agg_states = []
-      for inner_agg_states, agg_state in zip(
-          inner_scan_agg_results, updated_current_level_aggs
-      ):
-        combined_agg_states.append(tuple([*inner_agg_states, agg_state]))
-
-      return (step_idx, tuple(combined_agg_states))
-
-    if self.remat_config.remat_collect_statistics:
-      # TODO(dkochkov): Consider adding more granular control for this remat.
-      _collect_stats = nnx.remat(_collect_stats)
-
-    collect_stats_scan = nnx.scan(
-        _collect_stats, length=length, in_axes=in_axes, out_axes=out_axes
-    )
-    return self._recursive_scan(
-        collect_stats_scan,
-        in_axes,
-        out_axes,
-        nest_level + 1,
-        nested_steps,
-        nested_queries_spec,
-        retrieve_fns,
-        nested_evaluators_groups,
-        nested_targets,
-        observe_fn,
-        process_fn,
-        process_obs,
-        batch_axis,
-    )
-
   @property
   def _effective_trainable_filter(self) -> nnx.filterlib.Filter:
     """Returns filter for trainable `nnx.Param` variables."""
@@ -1607,31 +1906,8 @@ class RolloutTrainer:
         train_stage.batch_size_per_device
     )
     ensemble_axis = self.ensemble_axis
-    model_state_scan_axes = nnx.StateAxes(
-        {typing.SimulationVariable: nnx.Carry, ...: None}
-    )
-
-    inputs_spec = train_stage.inputs_spec
-    rollout_spec = data_loading.sel_target_timedeltas(inputs_spec)
-    # rollout inputs might contain fields that are only used for initialization,
-    # so we keep only targets and fields inserted into queries.
-    rollout_spec = data_loading.select_query_data(
-        rollout_spec, train_stage.queries_spec
-    )
-    _, nested_rollout_specs = self._get_nested_steps_and_specs(rollout_spec)  # pyrefly: ignore[bad-argument-type]
-    targets_spec = data_loading.select_targets(
-        rollout_spec, train_stage.queries_spec
-    )
-    _, nested_targets_spec = self._get_nested_steps_and_specs(targets_spec)  # pyrefly: ignore[bad-argument-type]
-    full_queries_spec = _construct_full_queries_spec(  # include timedelta now.
-        rollout_spec, train_stage.queries_spec  # pyrefly: ignore[bad-argument-type]
-    )
-    nested_steps, nested_timed_queries_specs = self._get_nested_steps_and_specs(
-        full_queries_spec  # pyrefly: ignore[bad-argument-type]
-    )
-    nested_queries_specs = tuple(
-        data_specs.map_queries_spec(_remove_timedelta, spec)
-        for spec in nested_timed_queries_specs
+    scan_specs = make_rollout_scan_specs(
+        train_stage.inputs_spec, train_stage.queries_spec, self.model.timestep
     )
 
     # Setting up model components and helper functions.
@@ -1641,22 +1917,11 @@ class RolloutTrainer:
         model_def,
         temporaries,
     ) = self._split_model_and_process_obs()
-    step_fn, observe_fn, process_fn = self._get_step_observe_process_fns()
-    include_initial_loss = self.include_initial_loss
 
     def batched_parameter_loss_fn(
         params, non_params, rng, inputs, dynamic_data
     ):
       """Computes evaluation metrics for a batch of targets."""
-      init_slice, loaded_targets = _prepare_inputs_and_targets(
-          inputs,
-          self.model.timestep,
-          retrieve_fns,
-          train_stage.queries_spec,
-          batch_axis,  # pyrefly: ignore[bad-argument-type]
-      )
-
-      # Initializing the model state.
       process_obs, model = self._merge_model_and_process_obs(
           process_def,
           process_params,
@@ -1665,88 +1930,22 @@ class RolloutTrainer:
           non_params,
           temporaries,
       )
-      eb_model = self._initialize_vectorized_model(
+      (full_agg_state,) = compute_rollout_aggregations(
           model,
-          rng,
-          init_slice,
+          process_obs,
+          inputs,
           dynamic_data,
-          batch_axis,  # pyrefly: ignore[bad-argument-type]
-          ensemble_axis,
-      )
-      eb_model_state = nnx.state(eb_model, typing.SimulationVariable)
-      eb_model_state = self.training_mesh.with_sharding_constraint(
-          eb_model_state, 'horizontal'
-      )
-      nnx.update(eb_model, eb_model_state)
-
-      nested_evaluators = create_nested_evaluators(
-          loss_evaluator,
-          nested_targets_spec,
-          self.model.timestep,
-      )
-      init_agg_states = self._create_initial_nested_agg_states(
-          loss_evaluator,
-          eb_model,
-          process_obs,
-          nested_rollout_specs,
-          nested_queries_specs,
-          train_stage.batch_size_per_device,
-      )
-
-      if include_initial_loss:
-        initial_evaluators = create_initial_evaluators_from_nested(
-            nested_evaluators
-        )
-        (init_agg_states,) = self._compute_initial_observation_agg_states(
-            model=eb_model,
-            process_obs=process_obs,
-            init_slice=init_slice,
-            nested_queries_specs=nested_queries_specs,
-            nested_evaluators_groups=(initial_evaluators,),
-            init_agg_states_seq=(init_agg_states,),
-            observe_fn=observe_fn,
-            process_fn=process_fn,
-        )
-
-      def collect_statistics_step(
-          carry, model, process_obs, loaded_targets_slice, evaluator_slice
-      ) -> tuple[int, tuple[tuple[aggregation.AggregationState, ...]]]:  # pylint: disable=g-one-element-tuple
-        del evaluator_slice, loaded_targets_slice, process_obs
-        idx, (agg,) = carry
-        step_fn(model)  # advances model by 1 step.
-        model_state = nnx.state(model, typing.SimulationVariable)
-        model_state = self.training_mesh.with_sharding_constraint(
-            model_state, 'horizontal'
-        )
-        nnx.update(model, model_state)
-        return (idx + 1, (agg,))
-
-      scan_fn = self._recursive_scan(
-          collect_statistics_step,
-          in_axes=(nnx.Carry, model_state_scan_axes, None, 1, 0),
-          out_axes=nnx.Carry,
-          nest_level=0,
-          nested_steps=nested_steps,
-          nested_queries_spec=nested_queries_specs,
+          rng,
+          [loss_evaluator],
+          scan_specs,
+          batch_axis=batch_axis,  # pyrefly: ignore[bad-argument-type]
+          ensemble_axis=ensemble_axis,
+          mesh=self.training_mesh,
+          remat_config=self.remat_config,
+          include_initial_loss=self.include_initial_loss,
+          constrain_state_sharding=True,
+          compute_on_host=self.compute_loss_on_host,
           retrieve_fns=retrieve_fns,
-          nested_evaluators_groups=(nested_evaluators,),
-          nested_targets=loaded_targets,
-          observe_fn=observe_fn,
-          process_fn=process_fn,
-          process_obs=process_obs,
-          batch_axis=batch_axis,
-      )
-
-      _, (loss_agg_state_tuple,) = scan_fn(
-          (0, (init_agg_states,)),
-          eb_model,
-          process_obs,
-          loaded_targets if loaded_targets else (None,) * len(nested_steps),
-          (nested_evaluators,),
-      )
-      # Flatten aggregation states from all levels.
-      full_agg_state = functools.reduce(
-          _merge_agg_states, loss_agg_state_tuple, {}
       )
       loss_value = loss_evaluator.evaluate_total({}, {}, full_agg_state).data  # pyrefly: ignore[bad-argument-type]
       return loss_value
@@ -1794,31 +1993,11 @@ class RolloutTrainer:
         eval_schema.batch_size_per_device
     )
     ensemble_axis = eval_schema.ensemble_axis or self.ensemble_axis
-    model_state_scan_axes = nnx.StateAxes(
-        {typing.SimulationVariable: nnx.Carry, ...: None}
+    scan_specs = make_rollout_scan_specs(
+        eval_schema.inputs_spec, eval_schema.queries_spec, self.model.timestep
     )
-    inputs_spec = eval_schema.inputs_spec
-    rollout_spec = data_loading.sel_target_timedeltas(inputs_spec)
-    # rollout inputs might contain fields that are only used for initialization,
-    # so we keep only targets and fields inserted into queries.
-    rollout_spec = data_loading.select_query_data(
-        rollout_spec, eval_schema.queries_spec
-    )
-    _, nested_rollout_specs = self._get_nested_steps_and_specs(rollout_spec)  # pyrefly: ignore[bad-argument-type]
-    targets_spec = data_loading.select_targets(
-        rollout_spec, eval_schema.queries_spec
-    )
-    _, nested_targets_spec = self._get_nested_steps_and_specs(targets_spec)  # pyrefly: ignore[bad-argument-type]
-    full_queries_spec = _construct_full_queries_spec(  # include timedelta now.
-        rollout_spec, eval_schema.queries_spec  # pyrefly: ignore[bad-argument-type]
-    )
-    nested_steps, nested_timed_queries_specs = self._get_nested_steps_and_specs(
-        full_queries_spec  # pyrefly: ignore[bad-argument-type]
-    )
-    nested_queries_specs = tuple(
-        data_specs.map_queries_spec(_remove_timedelta, spec)
-        for spec in nested_timed_queries_specs
-    )
+    metrics_evaluator = eval_schema.metrics_evaluator
+    loss_evaluator = eval_schema.loss_evaluator
 
     # Setting up model components and helper functions.
     (
@@ -1827,23 +2006,12 @@ class RolloutTrainer:
         model_def,
         temporaries,
     ) = self._split_model_and_process_obs()
-    step_fn, observe_fn, process_fn = self._get_step_observe_process_fns()
-    include_initial_loss = self.include_initial_loss
 
     @train_utils.jit_once
     def batch_eval_statistics_fn(
         params, non_params, eval_step, inputs, dynamic_data
     ):
       """Computes evaluation statistics for a batch of targets."""
-      init_slice, loaded_targets = _prepare_inputs_and_targets(
-          inputs,
-          self.model.timestep,
-          retrieve_fns,
-          eval_schema.queries_spec,
-          batch_axis,  # pyrefly: ignore[bad-argument-type]
-      )
-
-      # Initializing the model state.
       [batch_size], [ensemble_size] = (
           batch_axis.shape,  # pyrefly: ignore[missing-attribute]
           ensemble_axis.shape,
@@ -1863,128 +2031,43 @@ class RolloutTrainer:
           non_params,
           temporaries,
       )
-      eb_model = self._initialize_vectorized_model(
-          model,
-          rng,
-          init_slice,
-          dynamic_data,
-          batch_axis,  # pyrefly: ignore[bad-argument-type]
-          ensemble_axis,
-      )
-      evaluators_seq, agg_states_seq = [], []
-      if eval_schema.metrics_evaluator:
-        nested_metrics = create_nested_evaluators(
-            eval_schema.metrics_evaluator,
-            nested_targets_spec,
-            self.model.timestep,
-        )
-        init_metrics_agg_states = self._create_initial_nested_agg_states(
-            eval_schema.metrics_evaluator,
-            eb_model,
-            process_obs,
-            nested_rollout_specs,
-            nested_queries_specs,
-            eval_schema.batch_size_per_device,
-        )
-        evaluators_seq.append(nested_metrics)
-        agg_states_seq.append(init_metrics_agg_states)
-      if eval_schema.loss_evaluator:
-        nested_losses = create_nested_evaluators(
-            eval_schema.loss_evaluator,
-            nested_targets_spec,
-            self.model.timestep,
-        )
-        init_loss_agg_states = self._create_initial_nested_agg_states(
-            eval_schema.loss_evaluator,
-            eb_model,
-            process_obs,
-            nested_rollout_specs,
-            nested_queries_specs,
-            eval_schema.batch_size_per_device,
-        )
-        evaluators_seq.append(nested_losses)
-        agg_states_seq.append(init_loss_agg_states)
-
-      evaluators_seq = tuple(evaluators_seq)
-      agg_states_seq = tuple(agg_states_seq)
-
-      if include_initial_loss:
-        initial_evaluators_groups = tuple(
-            create_initial_evaluators_from_nested(evs)
-            for evs in evaluators_seq
-        )
-        agg_states_seq = self._compute_initial_observation_agg_states(
-            model=eb_model,
-            process_obs=process_obs,
-            init_slice=init_slice,
-            nested_queries_specs=nested_queries_specs,
-            nested_evaluators_groups=initial_evaluators_groups,
-            init_agg_states_seq=agg_states_seq,
-            observe_fn=observe_fn,
-            process_fn=process_fn,
-        )
-
-      def collect_statistics_step(
-          carry,
-          model,
-          process_obs,
-          loaded_targets_slice,
-          evaluators_tuple,
-      ) -> tuple[int, tuple[NestedAggStates, ...]]:
-        del evaluators_tuple, loaded_targets_slice, process_obs
-        idx, agg_states_tuples_seq = carry  # aggs here are empty tuples.
-        step_fn(model)  # advances model by 1 step.
-        return (idx + 1, agg_states_tuples_seq)
-
-      scan_fn = self._recursive_scan(
-          collect_statistics_step,
-          in_axes=(nnx.Carry, model_state_scan_axes, None, 1, 0),
-          out_axes=nnx.Carry,
-          nest_level=0,
-          nested_steps=nested_steps,
-          nested_queries_spec=nested_queries_specs,
-          retrieve_fns=retrieve_fns,
-          nested_evaluators_groups=evaluators_seq,
-          nested_targets=loaded_targets,
-          observe_fn=observe_fn,
-          process_fn=process_fn,
-          process_obs=process_obs,
-          batch_axis=batch_axis,
-      )
-
-      _, agg_states_tuples_seq = scan_fn(
-          (0, agg_states_seq),
-          eb_model,
-          process_obs,
-          loaded_targets if loaded_targets else (None,) * len(nested_steps),
-          evaluators_seq,
-      )
-      n_evaluators = len(evaluators_seq)
-      # pylint: disable=unbalanced-tuple-unpacking
-      if n_evaluators == 2:  # both metrics and loss evaluators.
-        metrics_agg_tuple, loss_agg_tuple = agg_states_tuples_seq
-      elif n_evaluators == 1 and eval_schema.metrics_evaluator:  # only metrics.
-        (metrics_agg_tuple,) = agg_states_tuples_seq
-        loss_agg_tuple = None
-      elif n_evaluators == 1 and eval_schema.loss_evaluator:  # only loss.
-        metrics_agg_tuple = None
-        (loss_agg_tuple,) = agg_states_tuples_seq
-      else:
+      evaluators_seq = []
+      if metrics_evaluator:
+        evaluators_seq.append(metrics_evaluator)
+      if loss_evaluator:
+        evaluators_seq.append(loss_evaluator)
+      if not evaluators_seq:
         raise ValueError(
             'At least one of metrics_evaluator or loss_evaluator must be set.'
         )
-      # pylint: enable=unbalanced-tuple-unpacking
-      full_metrics_agg = (
-          functools.reduce(_merge_agg_states, metrics_agg_tuple, {})
-          if metrics_agg_tuple
-          else None
+      full_agg_states = iter(
+          compute_rollout_aggregations(
+              model,
+              process_obs,
+              inputs,
+              dynamic_data,
+              rng,
+              evaluators_seq,
+              scan_specs,
+              batch_axis=batch_axis,  # pyrefly: ignore[bad-argument-type]
+              ensemble_axis=ensemble_axis,
+              mesh=self.training_mesh,
+              remat_config=self.remat_config,
+              include_initial_loss=self.include_initial_loss,
+              constrain_state_sharding=False,
+              compute_on_host=self.compute_loss_on_host,
+              retrieve_fns=retrieve_fns,
+          )
       )
-      full_loss_agg = (
-          functools.reduce(_merge_agg_states, loss_agg_tuple, {})
-          if loss_agg_tuple
-          else None
+      # Aggregations are `None` for evaluators that are not set, and if there
+      # is nothing to score.
+      has_scans = bool(scan_specs.nested_steps)
+      full_metrics_agg = next(full_agg_states) if metrics_evaluator else None
+      full_loss_agg = next(full_agg_states) if loss_evaluator else None
+      return (
+          full_metrics_agg if has_scans else None,
+          full_loss_agg if has_scans else None,
       )
-      return full_metrics_agg, full_loss_agg
 
     return batch_eval_statistics_fn
 

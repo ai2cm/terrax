@@ -850,25 +850,28 @@ def _nested_steps_and_specs(
 
 @dataclasses.dataclass(frozen=True)
 class RolloutScanSpecs:
-  """Structure of the nested scans in which a rollout is scored.
+  """Specs of the nested scans that `compute_rollout_aggregations` runs.
 
-  Data with different `timedelta` axes is scored in nested scans, see
-  `scan_utils.nested_scan_specs`: a step of the innermost scan advances the
-  model by `timestep`, and a step of any other scan runs the scan nested in
-  it. After each of its steps, a scan observes the model and scores the
-  entries that are available at its cadence. Entries of the tuples below
-  correspond to scans, ordered from the innermost to the outermost.
+  The variables of a rollout can have different time steps. The rollout runs
+  one scan for the timestep of the model and one for every longer time step in
+  the data, nested from the shortest to the longest step. A step of the
+  innermost scan advances the model by `timestep`. A step of any other scan
+  runs the scan inside it. After each step, a scan observes the model and
+  scores the variables that have the time step of that scan.
 
-  Use `make_rollout_scan_specs` to derive these from the specs of the data.
+  Each tuple below is ordered from the innermost scan to the outermost.
+  `make_rollout_scan_specs` computes them from the specs of the data.
 
   Attributes:
-    timestep: Timestep of the model, i.e. the step of the innermost scan.
-    queries_spec: Queries spec of the rollout.
+    timestep: Timestep of the model.
+    queries_spec: The queries spec passed to `make_rollout_scan_specs`. It
+      selects the variables of the data at `timedelta > 0` that are targets or
+      are inserted into queries.
     nested_steps: Number of steps of each scan.
-    nested_queries_specs: Queries spec that is observed in each scan, without
+    nested_queries_specs: Queries spec that each scan observes, without
       `timedelta` axes.
-    nested_data_specs: Coordinates of the data used in each scan, i.e. of the
-      targets and of the fields that are inserted into queries.
+    nested_data_specs: Coordinates of the data that each scan reads, which are
+      its targets and the fields that it inserts into queries.
     nested_targets_specs: Coordinates of the targets of each scan.
   """
 
@@ -885,29 +888,32 @@ def make_rollout_scan_specs(
     queries_spec: data_specs.QueriesSpec,
     timestep: np.timedelta64,
 ) -> RolloutScanSpecs:
-  """Returns the structure of nested scans that score a rollout.
+  """Returns the specs of the nested scans of a rollout.
 
   Args:
-    inputs_spec: Coordinates of the data of a rollout, with `timedelta` axes.
-      Entries at `timedelta > 0` that `queries_spec` refers to determine the
-      scans; other entries are ignored.
-    queries_spec: Queries spec of the rollout, without `timedelta` axes and
-      without `OptionalSpec` entries. `RolloutTrainer` additionally wraps fields
-      that are inserted into queries in `typing.Auxiliary`.
+    inputs_spec: Coordinates of the data of the rollout, with `timedelta` axes.
+      The scans are computed from the entries at `timedelta > 0` of the
+      variables that `queries_spec` uses. Other entries are ignored.
+    queries_spec: Spec of the queries that the model is observed with during
+      the rollout, without `timedelta` axes. It must not contain `OptionalSpec`
+      entries. `RolloutTrainer` resolves those, and by default wraps
+      `FieldInQuerySpec` entries in `typing.Auxiliary`, before it calls this
+      function.
     timestep: Timestep of the model.
 
   Returns:
-    Specs of the nested scans, see `RolloutScanSpecs`.
+    Specs with one scan for `timestep` and one for every longer time step in
+    the selected entries of `inputs_spec`.
   """
   rollout_spec = data_loading.sel_target_timedeltas(inputs_spec)
   # rollout inputs might contain fields that are only used for initialization,
   # so we keep only targets and fields inserted into queries.
   rollout_spec = data_loading.select_query_data(rollout_spec, queries_spec)
-  _, nested_data_specs = _nested_steps_and_specs(rollout_spec, timestep)  # pyrefly: ignore[bad-argument-type]
+  _, nested_data_specs = _nested_steps_and_specs(rollout_spec, timestep)
   targets_spec = data_loading.select_targets(rollout_spec, queries_spec)
-  _, nested_targets_specs = _nested_steps_and_specs(targets_spec, timestep)  # pyrefly: ignore[bad-argument-type]
+  _, nested_targets_specs = _nested_steps_and_specs(targets_spec, timestep)
   full_queries_spec = _construct_full_queries_spec(  # include timedelta now.
-      rollout_spec, queries_spec  # pyrefly: ignore[bad-argument-type]
+      rollout_spec, queries_spec
   )
   nested_steps, nested_timed_queries_specs = _nested_steps_and_specs(
       full_queries_spec, timestep  # pyrefly: ignore[bad-argument-type]
@@ -1165,7 +1171,7 @@ def _recursive_scan(
     run_evaluator_fn: Callable[..., aggregation.AggregationState],
     combine_agg_states_fn: Callable[..., aggregation.AggregationState],
     training_mesh: parallelism.Mesh,
-    batch_axis: cx.Coordinate | None,
+    batch_axis: cx.SizedAxis,
     remat_collect_statistics: bool,
 ) -> Callable[..., Any]:
   """Recursively builds a nested scan function for collecting stats."""
@@ -1222,7 +1228,7 @@ def _recursive_scan(
         run_evaluator_fn=run_evaluator_fn,
         combine_agg_states_fn=combine_agg_states_fn,
         training_mesh=training_mesh,
-        batch_axis=batch_axis,  # pyrefly: ignore[bad-argument-type]
+        batch_axis=batch_axis,
     )
 
     # Combine inner and current agg states.
@@ -1277,24 +1283,27 @@ def compute_rollout_aggregations(
     compute_on_host: bool = False,
     retrieve_fns: tuple[Callable[[int], PyTree], ...] | None = None,
 ) -> tuple[dict[str, dict[str, aggregation.AggregationState]], ...]:
-  """Returns aggregation states of evaluators over an ensemble rollout.
+  """Returns the aggregation states of evaluators for a rollout of `model`.
 
-  This is the computation that `RolloutTrainer` differentiates in a training
-  step and runs in an evaluation step. A copy of `model` is vectorized over
-  `batch_axis` and `ensemble_axis`, initialized from the entries of `inputs` at
-  `timedelta <= 0` and advanced through the nested scans described by
-  `scan_specs`. After the steps of each scan the model is observed, and each
-  evaluator scores the processed observations against the processed data at
-  that lead time. The aggregation states of all lead times are added up.
+  A copy of `model` is vectorized over `batch_axis` and `ensemble_axis` and
+  initialized from the entries of `inputs` at `timedelta <= 0`. It is then
+  advanced through the nested scans of `scan_specs`. After each step of a scan,
+  the model is observed, `process_observations` is applied to the observations
+  and to the targets of that lead time, and every evaluator aggregates the two.
+  The aggregation states of all lead times are summed.
 
-  Evaluators receive `timedelta` and `times` context fields with the lead time
-  of the scored observations, see `create_nested_evaluators`.
+  The evaluators of a scan that has targets get two context fields from
+  `create_nested_evaluators`: `timedelta` is the lead time of the step that is
+  scored, and `times` holds all lead times of that scan after the initial
+  time.
 
-  The function can be called within `jax.jit` and differentiated with respect
-  to the variables of `model` and `process_observations`. As with other `nnx`
-  transforms, modules must then be created or merged within the same trace.
+  `RolloutTrainer` differentiates this function in training steps and calls it
+  in evaluation steps. The function can be called inside `jax.jit` and
+  differentiated with respect to the variables of `model` and
+  `process_observations`. It applies `nnx` transforms to both modules, so they
+  must be created or merged inside the same trace.
 
-  Example of a loss of an ensemble forecast:
+  Example that computes the loss of an ensemble forecast:
 
     scan_specs = make_rollout_scan_specs(
         inputs_spec, queries_spec, model.timestep
@@ -1320,8 +1329,9 @@ def compute_rollout_aggregations(
       `batch_axis`.
     rng: Random keys for the random processes of the model, with `batch_axis`
       and `ensemble_axis`.
-    evaluators_seq: Evaluators to aggregate, e.g. a loss and metrics.
-    scan_specs: Structure of the nested scans of the rollout, as returned by
+    evaluators_seq: Evaluators whose statistics are aggregated over the
+      rollout, e.g. a loss and metrics.
+    scan_specs: Specs of the nested scans, as returned by
       `make_rollout_scan_specs` for the specs of `inputs` and the timestep of
       `model`.
     batch_axis: Batch axis of `inputs`, `dynamic_inputs` and `rng`.
@@ -1329,23 +1339,25 @@ def compute_rollout_aggregations(
     mesh: Parallelism mesh whose 'horizontal' partition schema constrains the
       sharding of the simulation state, predictions and targets. Defaults to a
       mesh that applies no constraints.
-    remat_config: Rematerialization of the rollout in the backward pass.
+    remat_config: Sets which parts of the rollout are rematerialized in the
+      backward pass.
     include_initial_loss: Whether to also score the model at `timedelta == 0`,
-      i.e. right after initialization. Requires a `timedelta == 0` entry in
-      `inputs` for all variables used in queries.
+      right after it is initialized. Every variable used in queries must then
+      have a `timedelta == 0` entry in `inputs`.
     constrain_state_sharding: Whether to additionally constrain the sharding of
       the simulation state after initialization and after every model step,
       outside of the rematerialized step function. `RolloutTrainer` sets this
       in training steps, but not in evaluation steps.
     compute_on_host: Whether to evaluate and combine aggregation states on the
       host rather than on the device.
-    retrieve_fns: Functions for each scan that return the data of that scan at
-      a given step index via a callback, instead of taking it from `inputs`.
+    retrieve_fns: One function per scan that takes the number of model steps
+      taken so far and returns the data of that scan at that lead time. If set,
+      the data at `timedelta > 0` is not read from `inputs`.
 
   Returns:
-    Aggregation states for each evaluator in `evaluators_seq`, summed over the
-    lead times of the rollout and keyed as returned by `evaluate` of the
-    evaluator.
+    The aggregation states of each evaluator in `evaluators_seq`, summed over
+    the lead times of the rollout and keyed as returned by its `evaluate`
+    method.
   """
   if scan_specs.timestep != model.timestep:
     raise ValueError(

@@ -1413,7 +1413,7 @@ def _mse_evaluator(dims_to_reduce) -> evaluators.Evaluator:
   )
 
 
-class ComputeRolloutAggregationsTest(parameterized.TestCase):
+class ComputeRolloutAggregationsTest(absltest.TestCase):
   """Tests `compute_rollout_aggregations` on a model with known dynamics.
 
   The model adds `[1, -2]` to `x` in every step, so that its state `n` steps
@@ -1426,13 +1426,16 @@ class ComputeRolloutAggregationsTest(parameterized.TestCase):
     step 0: [[0, 1], [2, -1]] (initialized from the data)
     step 2: [[2, -3], [4, -5]]
     step 4: [[4, -7], [6, -9]]
-  and of 'fixed_point' x: [1, -1] at step 0 and [-7, -9] at step 4.
+    step 6: [[6, -11], [8, -13]]
+    step 8: [[8, -15], [10, -17]]
+  and of 'fixed_point' x: [1, -1] at step 0, [-7, -9] at step 4 and
+  [-15, -17] at step 8.
   """
 
   def _compute_mse(
       self, with_fixed_point: bool, include_initial_loss: bool = False
   ) -> dict[str, float]:
-    """Returns MSE of `x` over a 4 step rollout for each dataset."""
+    """Returns MSE of `x` over an 8 step rollout for each dataset."""
     k = cx.LabeledAxis('k', np.arange(2))
     step_delta = cx.field(np.array([1.0, -2.0], np.float32), k)
     model = lorenz96.LearnedLorenz96(
@@ -1448,11 +1451,13 @@ class ComputeRolloutAggregationsTest(parameterized.TestCase):
     batch_axis = cx.SizedAxis('batch', 2)
     ensemble_axis = cx.SizedAxis('ensemble', 2)
 
-    slow_timedelta = coordinates.TimeDelta(np.arange(3) * 2 * model.timestep)
+    slow_timedelta = coordinates.TimeDelta(np.arange(5) * 2 * model.timestep)
     slow_x = np.array(
         [
-            [[0, 1], [3, -3], [4, -5]],  # errors: [-1, 0] and [0, -2].
-            [[2, -1], [4, -4], [9, -9]],  # errors: [0, -1] and [-3, 0].
+            # errors: [-1, 0], [0, -2], [0, -1] and [0, 0].
+            [[0, 1], [3, -3], [4, -5], [6, -10], [8, -15]],
+            # errors: [0, -1], [-3, 0], [1, 0] and [-2, 0].
+            [[2, -1], [4, -4], [9, -9], [7, -13], [12, -17]],
         ],
         np.float32,
     )
@@ -1477,10 +1482,10 @@ class ComputeRolloutAggregationsTest(parameterized.TestCase):
     mse_evaluators = {'slow': _mse_evaluator(('ensemble', 'batch', 'k'))}
     if with_fixed_point:
       fixed_point_timedelta = coordinates.TimeDelta(
-          np.arange(2) * 4 * model.timestep
+          np.arange(3) * 4 * model.timestep
       )
-      # errors: [-2, 0] at step 0 and [-1, -3] at step 4.
-      fixed_point_x = np.array([[3, -6], [-1, -6]], np.float32)
+      # errors: [-2, 0] at step 0, [-1, -3] at step 4 and [0, 2] at step 8.
+      fixed_point_x = np.array([[3, -6, -15], [-1, -6, -19]], np.float32)
       inputs['fixed_point'] = {
           'x': cx.field(fixed_point_x, batch_axis, fixed_point_timedelta)
       }
@@ -1514,7 +1519,7 @@ class ComputeRolloutAggregationsTest(parameterized.TestCase):
         for dataset_key, values in metric_values.items()
     }
 
-  def assert_mse_equal(self, actual: dict[str, float], expected):
+  def assertMseEqual(self, actual: dict[str, float], expected):
     self.assertSameElements(actual, expected)
     for dataset_key, expected_value in expected.items():
       # Inputs, predictions and squared errors are integers that are exact in
@@ -1525,19 +1530,20 @@ class ComputeRolloutAggregationsTest(parameterized.TestCase):
 
   def test_single_cadence(self):
     actual = self._compute_mse(with_fixed_point=False)
-    # squared errors [1, 0, 0, 1] at step 2 and [0, 4, 9, 0] at step 4.
-    self.assert_mse_equal(actual, {'slow': 15 / 8})
+    # squared errors [1, 0, 0, 1] at step 2, [0, 4, 9, 0] at step 4,
+    # [0, 1, 1, 0] at step 6 and [0, 0, 4, 0] at step 8.
+    self.assertMseEqual(actual, {'slow': 21 / 16})
 
   def test_nested_cadences(self):
     actual = self._compute_mse(with_fixed_point=True)
-    # 'fixed_point' squared errors [1, 9] at step 4.
-    self.assert_mse_equal(actual, {'slow': 15 / 8, 'fixed_point': 10 / 2})
+    # 'fixed_point' squared errors [1, 9] at step 4 and [0, 4] at step 8.
+    self.assertMseEqual(actual, {'slow': 21 / 16, 'fixed_point': 14 / 4})
 
   def test_include_initial_loss(self):
     actual = self._compute_mse(with_fixed_point=True, include_initial_loss=True)
     # Step 0 adds 4 exact predictions to 'slow', and squared errors [4, 0] to
     # 'fixed_point', whose target is not the value the model is initialized to.
-    self.assert_mse_equal(actual, {'slow': 15 / 12, 'fixed_point': 14 / 4})
+    self.assertMseEqual(actual, {'slow': 21 / 20, 'fixed_point': 18 / 6})
 
 
 if __name__ == '__main__':

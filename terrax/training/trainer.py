@@ -853,9 +853,10 @@ class RolloutScanSpecs:
   """Structure of the nested scans in which a rollout is scored.
 
   Data with different `timedelta` axes is scored in nested scans, see
-  `scan_utils.nested_scan_specs`: the innermost scan advances the model by
-  `timestep`, and after each of its steps a scan observes the model and scores
-  the entries that are available at that cadence. Entries of the tuples below
+  `scan_utils.nested_scan_specs`: a step of the innermost scan advances the
+  model by `timestep`, and a step of any other scan runs the scan nested in
+  it. After each of its steps, a scan observes the model and scores the
+  entries that are available at its cadence. Entries of the tuples below
   correspond to scans, ordered from the innermost to the outermost.
 
   Use `make_rollout_scan_specs` to derive these from the specs of the data.
@@ -1046,20 +1047,18 @@ def _create_initial_nested_agg_states(
     evaluator: EvaluatorLike,
     model: api.Model,
     process_obs: nnx.Module,
-    nested_specs: tuple[
-        DataSpec, ...
-    ],  # rollout specs, right? in principle don't need input timedelta here.
+    nested_specs: tuple[DataSpec, ...],
     nested_queries_spec: tuple[data_specs.QueriesSpec, ...],
     batch_axis: cx.Coordinate | None,
 ) -> tuple[aggregation.AggregationState, ...]:
   """Creates a tuple of initial aggregation states for each nested level."""
   initial_nested_agg_states = []
   for input_spec, query_spec in zip(nested_specs, nested_queries_spec):
-    time_slice_struct = data_loading.time_slice_struct(
+    data_slice_struct = data_loading.time_slice_struct(
         input_spec, batch_axis
     )  # these are cx.Fields wrapping shaped dtypes.
     prediction_struct, target_struct = _predictions_and_targets_structs(
-        model, process_obs, time_slice_struct, query_spec
+        model, process_obs, data_slice_struct, query_spec
     )
     # TODO(dkochkov): Update evaluators to drop the if condition below.
     initial_nested_agg_states.append(
@@ -1315,14 +1314,16 @@ def compute_rollout_aggregations(
     inputs: Data of the rollout as loaded by `data_loading.DataLoader`: fields
       keyed by dataset key and variable name with `batch_axis` and `timedelta`
       axes. Entries at `timedelta > 0` are used as targets and inserted into
-      queries. If `retrieve_fns` is set, only the entries at `timedelta <= 0`.
+      queries. If `retrieve_fns` is set, `inputs` must contain only the
+      entries at `timedelta <= 0`.
     dynamic_inputs: Dynamic inputs of the model over the rollout, with
       `batch_axis`.
     rng: Random keys for the random processes of the model, with `batch_axis`
       and `ensemble_axis`.
     evaluators_seq: Evaluators to aggregate, e.g. a loss and metrics.
     scan_specs: Structure of the nested scans of the rollout, as returned by
-      `make_rollout_scan_specs` for the specs of `inputs`.
+      `make_rollout_scan_specs` for the specs of `inputs` and the timestep of
+      `model`.
     batch_axis: Batch axis of `inputs`, `dynamic_inputs` and `rng`.
     ensemble_axis: Axis of the ensemble members of each batch element.
     mesh: Parallelism mesh whose 'horizontal' partition schema constrains the
@@ -1331,11 +1332,11 @@ def compute_rollout_aggregations(
     remat_config: Rematerialization of the rollout in the backward pass.
     include_initial_loss: Whether to also score the model at `timedelta == 0`,
       i.e. right after initialization. Requires a `timedelta == 0` entry in
-      `inputs` for all variables used in queries, and is not supported
-      together with `retrieve_fns`.
+      `inputs` for all variables used in queries.
     constrain_state_sharding: Whether to additionally constrain the sharding of
       the simulation state after initialization and after every model step,
-      outside of the rematerialized step function.
+      outside of the rematerialized step function. `RolloutTrainer` sets this
+      in training steps, but not in evaluation steps.
     compute_on_host: Whether to evaluate and combine aggregation states on the
       host rather than on the device.
     retrieve_fns: Functions for each scan that return the data of that scan at
@@ -1346,9 +1347,9 @@ def compute_rollout_aggregations(
     lead times of the rollout and keyed as returned by `evaluate` of the
     evaluator.
   """
-  if include_initial_loss and retrieve_fns is not None:
-    raise NotImplementedError(
-        'include_initial_loss is not yet supported with retrieve_fns.'
+  if scan_specs.timestep != model.timestep:
+    raise ValueError(
+        f'{scan_specs.timestep=} does not match {model.timestep=}.'
     )
   init_slice, loaded_targets = _prepare_inputs_and_targets(
       inputs,
@@ -1519,9 +1520,6 @@ class RolloutTrainer:
     if self.include_initial_loss:
       for stage in [*self.train_schedule.stages, *self.eval_schedule.stages]:
         _validate_initial_loss_inputs(stage.inputs_spec, stage.queries_spec)
-    self.run_evaluator = _maybe_on_host(
-        _run_evaluator, self.compute_loss_on_host
-    )
     self.combine_agg_states = _maybe_on_host(
         _combine_agg_states, self.compute_loss_on_host
     )
@@ -1918,6 +1916,10 @@ class RolloutTrainer:
         temporaries,
     ) = self._split_model_and_process_obs()
 
+    remat_config = self.remat_config
+    include_initial_loss = self.include_initial_loss
+    compute_loss_on_host = self.compute_loss_on_host
+
     def batched_parameter_loss_fn(
         params, non_params, rng, inputs, dynamic_data
     ):
@@ -1941,10 +1943,10 @@ class RolloutTrainer:
           batch_axis=batch_axis,  # pyrefly: ignore[bad-argument-type]
           ensemble_axis=ensemble_axis,
           mesh=self.training_mesh,
-          remat_config=self.remat_config,
-          include_initial_loss=self.include_initial_loss,
+          remat_config=remat_config,
+          include_initial_loss=include_initial_loss,
           constrain_state_sharding=True,
-          compute_on_host=self.compute_loss_on_host,
+          compute_on_host=compute_loss_on_host,
           retrieve_fns=retrieve_fns,
       )
       loss_value = loss_evaluator.evaluate_total({}, {}, full_agg_state).data  # pyrefly: ignore[bad-argument-type]
@@ -2007,6 +2009,10 @@ class RolloutTrainer:
         temporaries,
     ) = self._split_model_and_process_obs()
 
+    remat_config = self.remat_config
+    include_initial_loss = self.include_initial_loss
+    compute_loss_on_host = self.compute_loss_on_host
+
     @train_utils.jit_once
     def batch_eval_statistics_fn(
         params, non_params, eval_step, inputs, dynamic_data
@@ -2040,7 +2046,7 @@ class RolloutTrainer:
         raise ValueError(
             'At least one of metrics_evaluator or loss_evaluator must be set.'
         )
-      full_agg_states = iter(
+      full_agg_states = list(
           compute_rollout_aggregations(
               model,
               process_obs,
@@ -2052,22 +2058,20 @@ class RolloutTrainer:
               batch_axis=batch_axis,  # pyrefly: ignore[bad-argument-type]
               ensemble_axis=ensemble_axis,
               mesh=self.training_mesh,
-              remat_config=self.remat_config,
-              include_initial_loss=self.include_initial_loss,
+              remat_config=remat_config,
+              include_initial_loss=include_initial_loss,
               constrain_state_sharding=False,
-              compute_on_host=self.compute_loss_on_host,
+              compute_on_host=compute_loss_on_host,
               retrieve_fns=retrieve_fns,
           )
       )
-      # Aggregations are `None` for evaluators that are not set, and if there
-      # is nothing to score.
-      has_scans = bool(scan_specs.nested_steps)
-      full_metrics_agg = next(full_agg_states) if metrics_evaluator else None
-      full_loss_agg = next(full_agg_states) if loss_evaluator else None
-      return (
-          full_metrics_agg if has_scans else None,
-          full_loss_agg if has_scans else None,
-      )
+      if not scan_specs.nested_steps:  # nothing to score.
+        return None, None
+      # Aggregations are ordered as `evaluators_seq`, and are `None` for
+      # evaluators that are not set.
+      full_metrics_agg = full_agg_states.pop(0) if metrics_evaluator else None
+      full_loss_agg = full_agg_states.pop(0) if loss_evaluator else None
+      return full_metrics_agg, full_loss_agg
 
     return batch_eval_statistics_fn
 

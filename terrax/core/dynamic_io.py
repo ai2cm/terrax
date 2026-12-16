@@ -102,25 +102,23 @@ class DynamicInputSlice(DynamicInputModule):
       dummy_data[k] = cx.field(value, mock_dt, v)
     self.data = DynamicInput(dummy_data)
 
-  def update_dynamic_inputs(
-      self, dynamic_inputs: dict[str, dict[str, cx.Field]]
-  ) -> None:
-    if self.observation_key not in dynamic_inputs:
-      if self.optional_dynamic_spec:
-        return
-      # TODO(dkochkov): Consider allowing partial updates.
-      raise ValueError(
-          f'Observation key {self.observation_key!r} not found in dynamic'
-          f' inputs: {dynamic_inputs.keys()}'
-      )
-    inputs = dynamic_inputs[self.observation_key]
+  def _missing_key_error(self, dynamic_inputs) -> ValueError:
+    # TODO(dkochkov): Consider allowing partial updates.
+    return ValueError(
+        f'Observation key {self.observation_key!r} not found in dynamic'
+        f' inputs: {dynamic_inputs.keys()}'
+    )
+
+  def _time_and_data(
+      self, inputs: dict[str, cx.Field]
+  ) -> tuple[cx.Field, dict[str, cx.Field]]:
+    """Returns the times and the checked variables of this module's dataset."""
     if 'time' not in inputs:
       raise ValueError(
           f'Dynamic inputs under key {self.observation_key!r} do not have the'
           f" required 'time' variable: {inputs.keys()}"
       )
     time = inputs['time']
-    self.time.set_value(time)
     timedelta = cx.coords.extract(time.coordinate, coordinates.TimeDelta)
     data_dict = {}
     for k, c in self.keys_to_coords.items():
@@ -140,17 +138,60 @@ class DynamicInputSlice(DynamicInputModule):
             f' expected_coord={c}'
         )
       data_dict[k] = v
+    return time, data_dict
+
+  def _slice(
+      self, available_time: cx.Field, data: dict[str, cx.Field], time: cx.Field
+  ) -> typing.Fields:
+    """Returns `data` at the most recent of `available_time` for `time`."""
+    outputs = {}
+    for k, v in data.items():
+      field_index_fn = cx.cmap(slice_data_by_time)
+      outputs[k] = field_index_fn(
+          time, available_time.untag('timedelta'), v.untag('timedelta')
+      )
+    return outputs
+
+  def sliced(
+      self, dynamic_inputs: dict[str, dict[str, cx.Field]], time: cx.Field
+  ) -> typing.Fields:
+    """Returns the covariates of `dynamic_inputs` at the specified time.
+
+    Gives what `__call__(time)` returns after
+    `update_dynamic_inputs(dynamic_inputs)`, without reading or writing the
+    variables of this module.
+
+    Args:
+      dynamic_inputs: Datasets by observation key, as `update_dynamic_inputs`
+        takes them.
+      time: The time to slice at.
+
+    Raises:
+      ValueError: If the dataset of this module is not in `dynamic_inputs`,
+        also when `optional_dynamic_spec` is set, since there is then nothing
+        to return.
+    """
+    if self.observation_key not in dynamic_inputs:
+      raise self._missing_key_error(dynamic_inputs)
+    available_time, data = self._time_and_data(
+        dynamic_inputs[self.observation_key]
+    )
+    return self._slice(available_time, data, time)
+
+  def update_dynamic_inputs(
+      self, dynamic_inputs: dict[str, dict[str, cx.Field]]
+  ) -> None:
+    if self.observation_key not in dynamic_inputs:
+      if self.optional_dynamic_spec:
+        return
+      raise self._missing_key_error(dynamic_inputs)
+    time, data_dict = self._time_and_data(dynamic_inputs[self.observation_key])
+    self.time.set_value(time)
     self.data.set_value(data_dict)
 
   def __call__(self, time: cx.Field) -> typing.Fields:
     """Returns covariates at the specified time."""
-    outputs = {}
-    for k, v in self.data.get_value().items():
-      field_index_fn = cx.cmap(slice_data_by_time)
-      outputs[k] = field_index_fn(
-          time, self.time.get_value().untag('timedelta'), v.untag('timedelta')
-      )
-    return outputs
+    return self._slice(self.time.get_value(), self.data.get_value(), time)
 
   @property
   def inputs_spec(

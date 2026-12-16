@@ -15,7 +15,8 @@
 """Module-based API for calculating diagnostics of Terrax models."""
 
 import abc
-from typing import Any, Protocol
+import dataclasses
+from typing import Any, Protocol, runtime_checkable
 
 import coordax as cx
 from flax import nnx
@@ -66,6 +67,36 @@ class Extract(Protocol):
       **kwargs,
   ) -> dict[str, cx.Field]:
     """Extracts diagnostic fields from the callback method result and args."""
+
+
+@runtime_checkable
+class FunctionalDiagnostic(Protocol):
+  """Protocol for diagnostics whose state can be held by the caller.
+
+  The methods mirror those of `TemporalDiagnosticModule`, taking the state as
+  an argument and returning the new state where the module methods read and
+  write the variables of the module.
+  """
+
+  def initial_state(self) -> typing.Pytree:
+    """Returns the state `reset_diagnostic_state` resets to."""
+    ...
+
+  def updated_state(
+      self, state: typing.Pytree, inputs, *args, **kwargs
+  ) -> typing.Pytree:
+    """Returns `state` updated from the inputs, as `__call__` updates it."""
+    ...
+
+  def clock_advanced_state(
+      self, state: typing.Pytree, inputs: dict[str, Any]
+  ) -> typing.Pytree:
+    """Returns `state` after a time increment, as `advance_clock` leaves it."""
+    ...
+
+  def values_of_state(self, state: typing.Pytree) -> dict[str, cx.Field]:
+    """Returns the formatted diagnostics of `state`."""
+    ...
 
 
 def _check_and_get_periods(
@@ -168,13 +199,71 @@ class InstantDiagnostic(DiagnosticModule):
       v = v.get_value()  # get the underlying Field.
       self.instants[k].set_value(cx.field(jnp.zeros(v.shape), v.coordinate))
 
+  def initial_state(self) -> dict[str, cx.Field]:
+    """Returns the state `reset_diagnostic_state` resets to."""
+    return {
+        k: cx.field(jnp.zeros(c.shape), c)
+        for k, c in self.extract_coords.items()
+    }
+
+  def updated_state(
+      self, state: dict[str, cx.Field], inputs, *args, **kwargs
+  ) -> dict[str, cx.Field]:
+    """Returns `state` with the values extracted from the inputs.
+
+    Does not read or write the variables of this module.
+    """
+    diagnostics = self.extract(inputs, *args, **kwargs)
+    unknown = set(diagnostics) - set(state)
+    if unknown:
+      raise KeyError(
+          f'extract returned {sorted(unknown)}, which are not in'
+          f' extract_coords: {sorted(state)}'
+      )
+    return state | diagnostics
+
+  def clock_advanced_state(
+      self, state: dict[str, cx.Field], inputs: dict[str, Any]
+  ) -> dict[str, cx.Field]:
+    """Returns `state`, which does not depend on a clock."""
+    del inputs  # unused.
+    return state
+
+  def values_of_state(self, state: dict[str, cx.Field]) -> dict[str, cx.Field]:
+    """Returns the formatted diagnostics of `state`."""
+    return dict(state)
+
   def diagnostic_values(self) -> typing.Pytree:
-    return {k: v.get_value() for k, v in self.instants.items()}
+    return self.values_of_state(
+        {k: v.get_value() for k, v in self.instants.items()}
+    )
 
   def __call__(self, inputs, *args, **kwargs):
-    diagnostics = self.extract(inputs, *args, **kwargs)
-    for k, v in diagnostics.items():
+    state = {k: v.get_value() for k, v in self.instants.items()}
+    for k, v in self.updated_state(state, inputs, *args, **kwargs).items():
       self.instants[k].set_value(v)
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class IntervalDiagnosticState:
+  """State of an `IntervalDiagnostic`, held outside the module.
+
+  Attributes:
+    dt_mod_freq: Time since the last sub-interval update.
+    since_last_update: The accumulated values since the last sub-interval.
+    latest_update: The accumulated values since the last clock advance when
+      `accumulation_frequency` is set, otherwise empty.
+    per_period: The accumulated values for each `resolution` sub-interval.
+    instants: The most recent values when `include_instant` is set, otherwise
+      empty.
+  """
+
+  dt_mod_freq: cx.Field
+  since_last_update: dict[str, cx.Field]
+  latest_update: dict[str, cx.Field]
+  per_period: dict[str, cx.Field]
+  instants: dict[str, cx.Field]
 
 
 @nnx.dataclass
@@ -200,6 +289,11 @@ class IntervalDiagnostic(TemporalDiagnosticModule):
   `resolution` sub-interval), along with `{k}_instant` from the most recent
   `__call__` if `include_instant=True`. If `include_dt_offset=True`,
   `timedelta_since_sub_interval` is also included, primarily for debugging.
+
+  The state can be held in the module, with the methods above, or by the
+  caller, with `initial_state`, `updated_state`, `clock_advanced_state` and
+  `values_of_state`, which do not read or write the variables of the module.
+  `__call__`, `advance_clock` and `diagnostic_values` call the last three.
 
   Examples::
 
@@ -326,23 +420,77 @@ class IntervalDiagnostic(TemporalDiagnosticModule):
       if self.include_instant:
         self.instants[k].set_value(zeros_like(self.instants[k]))
 
-  def advance_clock(self, inputs, *args, **kwargs):
-    """Advances the internal clock and updates interval accumulations."""
-    del args, kwargs  # unused.
+  def initial_state(self) -> IntervalDiagnosticState:
+    """Returns the state `reset_diagnostic_state` resets to."""
+    zeros = lambda c: cx.field(jnp.zeros(c.shape), c)
+    with_intrvl = lambda c: cx.coords.compose(self.interval_axis, c)
+    coords = self.extract_coords
+    has_latest = self.accumulation_frequency is not None
+    return IntervalDiagnosticState(
+        dt_mod_freq=cx.field(jdt.Timedelta()),
+        since_last_update={k: zeros(c) for k, c in coords.items()},
+        latest_update=(
+            {k: zeros(c) for k, c in coords.items()} if has_latest else {}
+        ),
+        per_period={k: zeros(with_intrvl(c)) for k, c in coords.items()},
+        instants=(
+            {k: zeros(c) for k, c in coords.items()}
+            if self.include_instant
+            else {}
+        ),
+    )
+
+  def _state(self) -> IntervalDiagnosticState:
+    """Returns the state held in the variables of this module."""
+    values = lambda variables: {k: v.get_value() for k, v in variables.items()}
+    return IntervalDiagnosticState(
+        dt_mod_freq=self.dt_mod_freq.get_value(),
+        since_last_update=values(self.since_last_update),
+        latest_update=values(self.latest_update),
+        per_period=values(self.per_period),
+        instants=values(self.instants) if self.include_instant else {},
+    )
+
+  def _set_state(self, state: IntervalDiagnosticState) -> None:
+    """Writes `state` to the variables of this module."""
+    self.dt_mod_freq.set_value(state.dt_mod_freq)
+    for k, v in state.since_last_update.items():
+      self.since_last_update[k].set_value(v)
+    for k, v in state.latest_update.items():
+      self.latest_update[k].set_value(v)
+    for k, v in state.per_period.items():
+      self.per_period[k].set_value(v)
+    for k, v in state.instants.items():
+      self.instants[k].set_value(v)
+
+  def clock_advanced_state(
+      self, state: IntervalDiagnosticState, inputs: dict[str, Any]
+  ) -> IntervalDiagnosticState:
+    """Returns `state` with the clock advanced and accumulations updated.
+
+    Does not read or write the variables of this module.
+
+    Args:
+      state: The state to advance.
+      inputs: A dictionary holding `timedelta` when the module has no
+        `default_timedelta`.
+    """
     timedelta = _get_timedelta(inputs, self.default_timedelta)
-    dt = self.dt_mod_freq.get_value() + timedelta
+    dt = state.dt_mod_freq + timedelta
     should_accumulate = None
     if self.accumulation_frequency is not None:
       freq = jdt.to_timedelta(self.accumulation_frequency)
       should_accumulate = (dt == freq * (dt // freq)).data
     new_dt, is_update_step = _update_clock(dt, self.resolution)
-    self.dt_mod_freq.set_value(new_dt)
 
+    new_since_last = {}
+    new_latest = dict(state.latest_update)
+    new_per_period = {}
     for k in self.extract_coords:
-      per_period = self.per_period[k].get_value()
-      since_last = self.since_last_update[k].get_value()
+      per_period = state.per_period[k]
+      since_last = state.since_last_update[k]
       if should_accumulate is not None:
-        v = self.latest_update[k].get_value()
+        v = state.latest_update[k]
         inc = jax.lax.cond(
             should_accumulate,
             lambda x: x,
@@ -350,7 +498,7 @@ class IntervalDiagnostic(TemporalDiagnosticModule):
             v,
         )
         since_last = since_last + inc
-        self.latest_update[k].set_value(cx.field(0.0).broadcast_like(v))
+        new_latest[k] = cx.field(0.0).broadcast_like(v)
 
       def _update_per_period(per_period, since_last):
         updated = jnp.concatenate([per_period[1:], since_last[None]])
@@ -359,51 +507,81 @@ class IntervalDiagnostic(TemporalDiagnosticModule):
       i_ax = self.interval_axis
       per_period = per_period.untag(i_ax)
       update_per_period = cx.cmap(_update_per_period, out_axes=per_period.dims)
-      updated_per_period = update_per_period(per_period, since_last).tag(i_ax)
-      self.per_period[k].set_value(updated_per_period)
-      self.since_last_update[k].set_value(
-          jax.lax.cond(
-              is_update_step,
-              cx.field(0.0).broadcast_like,
-              lambda x: x,
-              since_last,
-          )
+      new_per_period[k] = update_per_period(per_period, since_last).tag(i_ax)
+      new_since_last[k] = jax.lax.cond(
+          is_update_step,
+          cx.field(0.0).broadcast_like,
+          lambda x: x,
+          since_last,
       )
+    return IntervalDiagnosticState(
+        dt_mod_freq=new_dt,
+        since_last_update=new_since_last,
+        latest_update=new_latest,
+        per_period=new_per_period,
+        instants=state.instants,
+    )
 
-  def diagnostic_values(self) -> typing.Pytree:
-    """Returns formatted diagnostics computed from the internal module state."""
+  def values_of_state(self, state: IntervalDiagnosticState) -> typing.Pytree:
+    """Returns the formatted diagnostics of `state`.
+
+    Does not read or write the variables of this module.
+    """
     values = {}
     periods = self.periods
     for name, interval in self._intervals.items():
       target_period = interval // self.resolution
       index = periods - int(target_period)
-      for k, v in self.per_period.items():
+      for k, v in state.per_period.items():
         # pylint: disable=cell-var-from-loop
         sum_fn = cx.cmap(lambda x: jnp.sum(x[index:], axis=0))
         # pylint: enable=cell-var-from-loop
-        sum_over_intervals = sum_fn(v.get_value().untag(self.interval_axis))
+        sum_over_intervals = sum_fn(v.untag(self.interval_axis))
         out_key = f'{k}_{name}' if name else k
         values[out_key] = sum_over_intervals
     if self.include_instant:
-      for k, v in self.instants.items():
-        values[k + '_instant'] = v.get_value()
+      for k, v in state.instants.items():
+        values[k + '_instant'] = v
     if self.include_dt_offset:
-      values['timedelta_since_sub_interval'] = self.dt_mod_freq.get_value()
+      values['timedelta_since_sub_interval'] = state.dt_mod_freq
     return values
+
+  def updated_state(
+      self, state: IntervalDiagnosticState, inputs, *args, **kwargs
+  ) -> IntervalDiagnosticState:
+    """Returns `state` with the values extracted from the inputs accumulated.
+
+    Does not read or write the variables of this module.
+    """
+    diagnostics = self.extract(inputs, *args, **kwargs)
+    to_latest = self.accumulation_frequency is not None
+    target = dict(state.latest_update if to_latest else state.since_last_update)
+    instants = dict(state.instants)
+    for k, v in diagnostics.items():
+      if k in self.extract_coords:
+        target[k] = target[k] + v
+        if self.include_instant:
+          instants[k] = v.order_as(self.extract_coords[k])
+    return IntervalDiagnosticState(
+        dt_mod_freq=state.dt_mod_freq,
+        since_last_update=state.since_last_update if to_latest else target,
+        latest_update=target if to_latest else state.latest_update,
+        per_period=state.per_period,
+        instants=instants,
+    )
+
+  def advance_clock(self, inputs, *args, **kwargs):
+    """Advances the internal clock and updates interval accumulations."""
+    del args, kwargs  # unused.
+    self._set_state(self.clock_advanced_state(self._state(), inputs))
+
+  def diagnostic_values(self) -> typing.Pytree:
+    """Returns formatted diagnostics computed from the internal module state."""
+    return self.values_of_state(self._state())
 
   def __call__(self, inputs, *args, **kwargs):
     """Updates the internal module state from the inputs."""
-    diagnostics = self.extract(inputs, *args, **kwargs)
-    target = (
-        self.since_last_update
-        if self.accumulation_frequency is None
-        else self.latest_update
-    )
-    for k, v in diagnostics.items():
-      if k in self.extract_coords:
-        target[k].set_value(target[k].get_value() + v)
-        if self.include_instant:
-          self.instants[k].set_value(v.order_as(self.extract_coords[k]))
+    self._set_state(self.updated_state(self._state(), inputs, *args, **kwargs))
 
 
 @nnx.dataclass

@@ -773,6 +773,47 @@ class BatchGaussianRandomFieldTest(BaseSphericalHarmonicRandomProcessTest):
       )
       self.assertEqual(actual_count, expected_count)
 
+  def test_state_held_by_caller_matches_state_held_by_module(self):
+    """Stepping a state held by the caller gives the module's own values."""
+    grf = self._make_grf((1.0, 2.7), (0.15, 0.2), (1, 2.1))
+    rng = cx.field(jax.random.key(3))
+    module_state_before = nnx.state(grf)
+    state = grf.initial_state(rng)
+    states = [state]
+    for _ in range(3):
+      states.append(grf.advanced_state(states[-1]))
+    with self.subTest('module_is_unchanged'):
+      chex.assert_trees_all_equal(nnx.state(grf), module_state_before)
+
+    grf.unconditional_sample(rng)
+    for i, state in enumerate(states):
+      with self.subTest(f'step_{i}'):
+        for coord in [None, self.ylm_map.ylm_grid, self.ylm_map.lon_lat_grid]:
+          cx_testing.assert_fields_equal(
+              grf.values_of_state(state, coord), grf.state_values(coord)
+          )
+      grf.advance()
+
+  def test_state_held_by_caller_evolves(self):
+    grf = self._make_grf((1.0, 2.7), (0.15, 0.2), (1, 2.1))
+    state = grf.initial_state(cx.field(jax.random.key(3)))
+    other = grf.initial_state(cx.field(jax.random.key(4)))
+    advanced = grf.advanced_state(state)
+    with self.subTest('initial_state_depends_on_key'):
+      self.assertFalse(np.array_equal(state.core.data, other.core.data))
+    with self.subTest('advancing_counts_steps_and_keeps_key'):
+      self.assertEqual(int(state.rng_step.data), 0)
+      self.assertEqual(int(advanced.rng_step.data), 1)
+      chex.assert_trees_all_equal(advanced.state_rng, state.state_rng)
+    with self.subTest('advancing_changes_values'):
+      self.assertFalse(np.array_equal(state.core.data, advanced.core.data))
+    with self.subTest('values_have_coordinates_of_the_process'):
+      axis = cx.SizedAxis('grf', 2)
+      self.assertEqual(
+          grf.values_of_state(state).coordinate,
+          cx.coords.compose(axis, self.ylm_map.lon_lat_grid),
+      )
+
   def test_init_under_jit(self):
     """Tests that random process can be initialized under jit."""
     ylm_map = spherical_harmonics.FixedYlmMapping(

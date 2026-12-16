@@ -964,8 +964,29 @@ class GaussianRandomField(RandomProcessModule):
       )
 
 
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class VectorizedRandomFieldState:
+  """State of a `VectorizedGaussianRandomField`, held outside the module.
+
+  Attributes:
+    state_rng: The key that the draws of `advanced_state` derive from.
+    rng_step: The number of times the state has been advanced.
+    core: The modal values of the fields.
+  """
+
+  state_rng: cx.Field
+  rng_step: cx.Field
+  core: cx.Field
+
+
 class VectorizedGaussianRandomField(RandomProcessModule):
-  """Vectorized version of GaussianRandomField process."""
+  """Vectorized version of GaussianRandomField process.
+
+  The state can be held in the module, with `unconditional_sample`, `advance`
+  and `state_values`, or by the caller, with `initial_state`, `advanced_state`
+  and `values_of_state`. The first three methods call the last three.
+  """
 
   def __init__(
       self,
@@ -1098,16 +1119,36 @@ class VectorizedGaussianRandomField(RandomProcessModule):
         draws.untag(self.axis, self.batch_grf_core.core_grid),
     ).tag(self.axis, self.batch_grf_core.core_grid)
 
-  def unconditional_sample(self, rng: cx.Field) -> None:
-    k, next_rng = cx.cmap(lambda k: tuple(jax.random.split(k, 2)))(rng)
-    self.state_rng.set_value(next_rng)
-    self.rng_step.set_value(
-        cx.field(jnp.zeros(k.shape, jnp.uint32), k.coordinate)
-    )
-    self.core.set_value(self._sample_core(k))
+  def initial_state(self, rng: cx.Field) -> VectorizedRandomFieldState:
+    """Returns an unconditional sample from the process as a state.
 
-  def advance(self) -> None:
-    rng, step = self.state_rng.get_value(), self.rng_step.get_value()
+    Does not read or write the state variables of this module. It draws from
+    `self.sampler`, so the module is left unchanged only when the sampler holds
+    no state (as `DistributionSampler` does).
+
+    Args:
+      rng: The key to sample with.
+    """
+    k, next_rng = cx.cmap(lambda k: tuple(jax.random.split(k, 2)))(rng)
+    return VectorizedRandomFieldState(
+        state_rng=next_rng,
+        rng_step=cx.field(jnp.zeros(k.shape, jnp.uint32), k.coordinate),
+        core=self._sample_core(k),
+    )
+
+  def advanced_state(
+      self, state: VectorizedRandomFieldState
+  ) -> VectorizedRandomFieldState:
+    """Returns `state` advanced by one step of the process.
+
+    Does not read or write the state variables of this module. It draws from
+    `self.sampler`, so the module is left unchanged only when the sampler holds
+    no state (as `DistributionSampler` does).
+
+    Args:
+      state: The state to advance.
+    """
+    rng, step = state.state_rng, state.rng_step
     draw_rng = cx.cmap(_advance_prng_key)(rng, step)
     # Draw from sampler outside vmap to handle stateful samplers correctly.
     draws = self.sampler.draw(draw_rng)
@@ -1118,27 +1159,64 @@ class VectorizedGaussianRandomField(RandomProcessModule):
     advance_collection = nnx.vmap(advance_single, in_axes=(0, 0, 0))
     next_core = cx.cmap(advance_collection, vmap=nnx.vmap, out_axes='leading')(
         self.batch_grf_core,
-        self.core.get_value().untag(self.axis, self.batch_grf_core.core_grid),
+        state.core.untag(self.axis, self.batch_grf_core.core_grid),
         draws.untag(self.axis, self.batch_grf_core.core_grid),
     ).tag(self.axis, self.batch_grf_core.core_grid)
-    self.rng_step.set_value(self.rng_step.get_value() + 1)
-    self.core.set_value(next_core)
+    return VectorizedRandomFieldState(
+        state_rng=rng, rng_step=step + 1, core=next_core
+    )
 
-  def state_values(
+  def values_of_state(
       self,
+      state: VectorizedRandomFieldState,
       coord: cx.Coordinate | None = None,
   ) -> cx.Field:
+    """Returns the values of `state` evaluated on `coord`.
+
+    Does not read or write the state of this module.
+
+    Args:
+      state: The state to evaluate.
+      coord: The modal or nodal grid of the process. Defaults to the nodal
+        grid.
+    """
     if coord is None:
       coord = self.ylm_map.lon_lat_grid
     if coord == self.ylm_map.ylm_grid:
-      return self.core.get_value()
+      return state.core
     elif coord == self.ylm_map.lon_lat_grid:
-      return self.ylm_map.to_nodal(self.core.get_value())
+      return self.ylm_map.to_nodal(state.core)
     else:
       raise ValueError(
           f'Interpolation is not supported yet, requested {coord=} '
           f'but the process is defined on {self.ylm_map.lon_lat_grid=}'
       )
+
+  def _state(self) -> VectorizedRandomFieldState:
+    """Returns the state held in the variables of this module."""
+    return VectorizedRandomFieldState(
+        state_rng=self.state_rng.get_value(),
+        rng_step=self.rng_step.get_value(),
+        core=self.core.get_value(),
+    )
+
+  def _set_state(self, state: VectorizedRandomFieldState) -> None:
+    """Writes `state` to the variables of this module."""
+    self.state_rng.set_value(state.state_rng)
+    self.rng_step.set_value(state.rng_step)
+    self.core.set_value(state.core)
+
+  def unconditional_sample(self, rng: cx.Field) -> None:
+    self._set_state(self.initial_state(rng))
+
+  def advance(self) -> None:
+    self._set_state(self.advanced_state(self._state()))
+
+  def state_values(
+      self,
+      coord: cx.Coordinate | None = None,
+  ) -> cx.Field:
+    return self.values_of_state(self._state(), coord)
 
   @classmethod
   def with_range_of_scales(

@@ -20,6 +20,7 @@ from typing import Literal
 
 import coordax as cx
 from terrax.atmosphere import state_conversion
+from terrax.core import contexts
 from terrax.core import coordinates
 from terrax.core import observation_operators
 from terrax.core import orographies
@@ -78,7 +79,9 @@ class StandardVariablesObservationOperator(
     Returns:
       Predicted fields matching the `query`.
     """
-    inputs = copy.copy(inputs)  # avoid mutating inputs.
+    source = inputs
+    # avoid mutating inputs.
+    inputs = copy.copy(contexts.fields_of(inputs))
     time = inputs.pop('time')
     interpolated = state_conversion.primitive_equations_to_uvtz(
         inputs=inputs,
@@ -94,7 +97,11 @@ class StandardVariablesObservationOperator(
     )
     if self.observation_correction is not None:
       inputs = self.mesh.with_sharding_constraint(inputs, 'vertical')
-      correction = self.observation_correction(inputs | {'time': time})
+      correction = contexts.fields_of(
+          self.observation_correction(
+              contexts.like(source, inputs | {'time': time})
+          )
+      )
       correction = pytree_utils.replace_with_matching_or_default(
           interpolated, correction
       )

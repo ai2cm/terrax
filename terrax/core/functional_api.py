@@ -208,6 +208,16 @@ class StatefulModel(api.Model):
         typing.DynamicInput,
     )
 
+  def to_vectorized(self, vectorization_specs, **kwargs) -> api.VectorizedModel:
+    # `init_randomness_vec_axes` vectorizes `RandomProcessModule` submodules,
+    # which this model does not have: it would leave the randomness unsampled.
+    if kwargs.get('init_randomness_vec_axes') is not None:
+      raise ValueError(
+          '`init_randomness_vec_axes` is not supported: the random processes of'
+          ' a `FunctionalModel` are not `RandomProcessModule`s.'
+      )
+    return super().to_vectorized(vectorization_specs, **kwargs)
+
   def _state(self) -> State:
     return typing.SimulationState(
         prognostics=self.prognostics.get_value(),

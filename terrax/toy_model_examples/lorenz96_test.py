@@ -234,6 +234,11 @@ class Lorenz96Test(parameterized.TestCase):
       x = wrapped_observed['slow']['x'].data
       self.assertFalse(np.allclose(x[0], x[1]))
 
+  def test_functional_model_rejects_noise_named_after_a_prognostic(self):
+    noise = lorenz96.FunctionalCorrelatedNoise(coord=self.k)
+    with self.assertRaisesRegex(ValueError, 'named after prognostics'):
+      lorenz96.FunctionalLorenz96(k_axis=self.k, randomness={'x': noise})
+
   def test_functional_model_steps_in_scan_without_variables(self):
     k, t0 = self.k, self.t0
     stateful, wrapped = self._stateful_and_wrapped_stochastic_models()

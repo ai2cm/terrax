@@ -906,6 +906,11 @@ class FunctionalLorenz96(functional_api.FunctionalModel):
   )
 
   def __post_init__(self):
+    reserved = {'x', 'time'} & set(self.randomness)
+    if reserved:
+      raise ValueError(
+          f'Random processes cannot be named after prognostics: {reserved}'
+      )
     self.operator = observation_operators.TransformObservationOperator(
         transforms.SelectKeys(['x', 'time'])
     )

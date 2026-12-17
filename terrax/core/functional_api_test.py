@@ -227,6 +227,15 @@ class StatefulModelTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "'modulation' not found"):
       model.update_dynamic_inputs({})
 
+  def test_vectorizing_randomness_by_spec_raises(self):
+    model = functional_api.StatefulModel(_Model(_x()))
+    ensemble = cx.SizedAxis('ensemble', 2)
+    with self.assertRaisesRegex(ValueError, 'init_randomness_vec_axes'):
+      model.to_vectorized(
+          {typing.SimulationVariable: ensemble},
+          init_randomness_vec_axes=ensemble,
+      )
+
   def test_vectorized_over_batch(self):
     x = _x()
     batch = cx.SizedAxis('batch', 2)

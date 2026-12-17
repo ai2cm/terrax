@@ -105,6 +105,21 @@ class SlicedDynamicInputsTest(parameterized.TestCase):
       )
 
 
+class DynamicInputSliceTest(absltest.TestCase):
+
+  def test_failed_update_leaves_module_unchanged(self):
+    axis = cx.SizedAxis('x', 3)
+    module = dynamic_io.DynamicInputSlice(
+        {'a': axis, 'missing': axis}, observation_key='abc'
+    )
+    time_before = module.time.get_value()
+    data_before = module.data.get_value()
+    with self.assertRaisesRegex(ValueError, "'missing' not found"):
+      module.update_dynamic_inputs(_dynamic_inputs(axis))
+    chex.assert_trees_all_equal(module.time.get_value(), time_before)
+    chex.assert_trees_all_equal(module.data.get_value(), data_before)
+
+
 if __name__ == '__main__':
   jax.config.parse_flags_with_absl()
   absltest.main()

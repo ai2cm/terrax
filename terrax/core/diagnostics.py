@@ -159,16 +159,53 @@ def _update_clock(
 
 
 @nnx.dataclass
-class CumulativeDiagnostic(DiagnosticModule):
-  """Diagnostic that tracks cumulative value of a dictionary of fields."""
+class FunctionalCumulativeDiagnostic(FunctionalDiagnostic):
+  """Tracks cumulative value of a dictionary of fields in a state the caller holds.
+
+  Attributes:
+    extract: A callable that computes diagnostic values.
+    extract_coords: Coordinates for each of the diagnostic fields keyed by name.
+  """
 
   extract: Extract = nnx.data()
   extract_coords: dict[str, cx.Coordinate]
 
+  def initial_state(self) -> dict[str, cx.Field]:
+    """Returns the state before any update, of zeros."""
+    return {
+        k: cx.field(jnp.zeros(c.shape), c)
+        for k, c in self.extract_coords.items()
+    }
+
+  def updated_state(
+      self, state: dict[str, cx.Field], inputs, *args, **kwargs
+  ) -> dict[str, cx.Field]:
+    """Returns `state` with the values extracted from the inputs added."""
+    diagnostics = self.extract(inputs, *args, **kwargs)
+    return state | {k: v + state[k] for k, v in diagnostics.items()}
+
+  def clock_advanced_state(
+      self, state: dict[str, cx.Field], inputs: dict[str, Any]
+  ) -> dict[str, cx.Field]:
+    """Returns `state`, which does not depend on a clock."""
+    del inputs  # unused.
+    return state
+
+  def values_of_state(self, state: dict[str, cx.Field]) -> dict[str, cx.Field]:
+    """Returns the formatted diagnostics of `state`."""
+    return dict(state)
+
+
+@nnx.dataclass
+class CumulativeDiagnostic(FunctionalCumulativeDiagnostic, DiagnosticModule):
+  """Diagnostic that tracks cumulative value of a dictionary of fields.
+
+  Holds the state of a `FunctionalCumulativeDiagnostic` in its variables.
+  """
+
   def __post_init__(self):
     self.cumulatives = {
-        k: Diagnostic(cx.field(jnp.zeros(c.shape), c))
-        for k, c in self.extract_coords.items()
+        k: Diagnostic(v) for k, v in self.initial_state().items()
     }
 
   def reset_diagnostic_state(self):
@@ -178,12 +215,14 @@ class CumulativeDiagnostic(DiagnosticModule):
       self.cumulatives[k].set_value(cx.field(jnp.zeros(v.shape), v.coordinate))
 
   def diagnostic_values(self) -> typing.Pytree:
-    return {k: v.get_value() for k, v in self.cumulatives.items()}
+    return self.values_of_state(
+        {k: v.get_value() for k, v in self.cumulatives.items()}
+    )
 
   def __call__(self, inputs, *args, **kwargs):
-    diagnostics = self.extract(inputs, *args, **kwargs)
-    for k, v in diagnostics.items():
-      self.cumulatives[k].set_value(v + self.cumulatives[k].get_value())
+    state = {k: v.get_value() for k, v in self.cumulatives.items()}
+    for k, v in self.updated_state(state, inputs, *args, **kwargs).items():
+      self.cumulatives[k].set_value(v)
 
 
 @nnx.dataclass
@@ -590,15 +629,30 @@ class IntervalDiagnostic(
     self._set_state(self.updated_state(self._state(), inputs, *args, **kwargs))
 
 
-@nnx.dataclass
-class TimeOffsetDiagnostic(TemporalDiagnosticModule):
-  """A diagnostic that tracks field values at given backwards-looking offset.
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class TimeOffsetDiagnosticState:
+  """State of a `TimeOffsetDiagnostic`, held outside the module.
 
-  This diagnostic enables retrieval of field values saved at previous simulation
-  steps. A call to ``diagnostic_values`` returns values with teporal `offset`
-  that are saved on the module's internal state. To provide the temporal context
-  for the value updates, this module requires an explicit call to
-  `advance_clock` method.
+  Attributes:
+    dt_mod_freq: Time since the last interval update.
+    latest_update: The most recent extracted values.
+    past_values: The stored values for each `resolution` step into the past.
+  """
+
+  dt_mod_freq: cx.Field
+  latest_update: dict[str, cx.Field]
+  past_values: dict[str, cx.Field]
+
+
+@nnx.dataclass
+class FunctionalTimeOffsetDiagnostic(FunctionalDiagnostic):
+  """Tracks field values at backwards-looking offsets in a state the caller holds.
+
+  The state stores the values extracted at previous simulation steps, and
+  `values_of_state` returns those with temporal `offset`. Time is held fixed
+  between `clock_advanced_state` calls, which provide the temporal context for
+  the values recorded by `updated_state`.
 
   Attributes:
     extract: A callable that computes diagnostic values.
@@ -607,16 +661,14 @@ class TimeOffsetDiagnostic(TemporalDiagnosticModule):
       specified as a dict, the output keys include a suffix from the dict keys.
     resolution: The duration of sub-intervals at which values are stored. Must
       evenly divide `offset` and `default_timedelta` if specified.
-    default_timedelta: Time increment to use in `advance_clock` if
+    default_timedelta: Time increment to use in `clock_advanced_state` if
       explicit 'timedelta' of type jdt.Timedelta is not provided in the inputs.
     include_dt_offset: Whether to include an additional diagnostic for the time
       since the last sub-interval update, useful for debugging.
     output_mapping: Dict providing optional renaming for keys in diagnostic
       values mapping default suffixed keys to user-specified ones.
-    dt_mod_freq: Time since the last interval update.
-    latest_update: The most recent values from `__call__`.
-    past_values: The stored values for each `resolution` step into the past.
     offset_axis: The coordinate axis for the offset dimension.
+    periods: The number of `resolution` steps into the past that are stored.
   """
 
   extract: Extract = nnx.data()
@@ -626,10 +678,7 @@ class TimeOffsetDiagnostic(TemporalDiagnosticModule):
   default_timedelta: np.timedelta64 | None = nnx.static(default=None)
   include_dt_offset: bool = nnx.static(default=False)
   output_mapping: dict[str, str] = nnx.static(default_factory=dict)
-  dt_mod_freq: typing.Diagnostic = nnx.data(init=False)
-  latest_update: dict[str, typing.Diagnostic] = nnx.data(init=False)
   offset_axis: coordinates.TimeDelta = nnx.static(init=False)
-  past_values: dict[str, typing.Diagnostic] = nnx.data(init=False)
   periods: int = nnx.static(init=False)
 
   def __post_init__(self):
@@ -645,18 +694,119 @@ class TimeOffsetDiagnostic(TemporalDiagnosticModule):
     self.periods = _check_and_get_periods(
         max_offset, self.resolution, 'max_offset'
     )
-    self.dt_mod_freq = typing.Diagnostic(cx.field(jdt.Timedelta()))
-    self.latest_update = {
-        k: Diagnostic(cx.field(jnp.zeros(c.shape), c))
-        for k, c in self.extract_coords.items()
-    }
     offset_deltas = np.arange(-self.periods, 1) * self.resolution
     self.offset_axis = coordinates.TimeDelta(offset_deltas)
+
+  def initial_state(self) -> TimeOffsetDiagnosticState:
+    """Returns the state before any update, of zeros."""
+    zeros = lambda c: cx.field(jnp.zeros(c.shape), c)
     with_offset = lambda c: cx.coords.compose(self.offset_axis, c)
-    self.past_values = {
-        k: Diagnostic(cx.field(jnp.zeros(with_offset(c).shape), with_offset(c)))
-        for k, c in self.extract_coords.items()
-    }
+    coords = self.extract_coords
+    return TimeOffsetDiagnosticState(
+        dt_mod_freq=cx.field(jdt.Timedelta()),
+        latest_update={k: zeros(c) for k, c in coords.items()},
+        past_values={k: zeros(with_offset(c)) for k, c in coords.items()},
+    )
+
+  def clock_advanced_state(
+      self, state: TimeOffsetDiagnosticState, inputs: dict[str, Any]
+  ) -> TimeOffsetDiagnosticState:
+    """Returns `state` with the clock advanced and past values updated.
+
+    Args:
+      state: The state to advance.
+      inputs: A dictionary holding `timedelta` when the module has no
+        `default_timedelta`.
+    """
+    timedelta = _get_timedelta(inputs, self.default_timedelta)
+    dt = state.dt_mod_freq + timedelta
+    new_dt, is_update_step = _update_clock(dt, self.resolution)
+
+    new_past_values = {}
+    for k in self.extract_coords:
+      past = state.past_values[k]
+      latest = state.latest_update[k]
+
+      def _update_past(past, latest):
+        updated = jnp.concatenate([past[1:], latest[None]])
+        return jnp.where(is_update_step, updated, past)
+
+      past = past.untag(self.offset_axis)
+      update_past = cx.cmap(_update_past, out_axes=past.dims)
+      new_past_values[k] = update_past(past, latest).tag(self.offset_axis)
+    return TimeOffsetDiagnosticState(
+        dt_mod_freq=new_dt,
+        latest_update=state.latest_update,
+        past_values=new_past_values,
+    )
+
+  def values_of_state(self, state: TimeOffsetDiagnosticState) -> typing.Pytree:
+    """Returns the formatted diagnostics of `state`."""
+    values = {}
+    periods = self.periods
+    for key_suffix, offset in self._offsets.items():
+      target_period = offset // self.resolution
+      index = periods - int(target_period)
+      for k, field in state.past_values.items():
+        # pylint: disable=cell-var-from-loop
+        selected = cx.cmap(lambda x: x[index])(field.untag(self.offset_axis))
+        # pylint: enable=cell-var-from-loop
+        out_key = f'{k}_{key_suffix}' if key_suffix else k
+        out_key = self.output_mapping.get(out_key, out_key)
+        values[out_key] = selected
+
+    if self.include_dt_offset:
+      values['timedelta_since_sub_interval'] = state.dt_mod_freq
+    return values
+
+  def updated_state(
+      self, state: TimeOffsetDiagnosticState, inputs, *args, **kwargs
+  ) -> TimeOffsetDiagnosticState:
+    """Returns `state` with the values extracted from the inputs recorded."""
+    diagnostics = self.extract(inputs, *args, **kwargs)
+    latest_update = dict(state.latest_update)
+    for k, v in diagnostics.items():
+      if k in self.extract_coords:
+        latest_update[k] = v
+    return TimeOffsetDiagnosticState(
+        dt_mod_freq=state.dt_mod_freq,
+        latest_update=latest_update,
+        past_values=state.past_values,
+    )
+
+
+@nnx.dataclass
+class TimeOffsetDiagnostic(
+    FunctionalTimeOffsetDiagnostic, TemporalDiagnosticModule
+):
+  """A diagnostic that tracks field values at given backwards-looking offset.
+
+  This diagnostic enables retrieval of field values saved at previous simulation
+  steps. A call to ``diagnostic_values`` returns values with teporal `offset`
+  that are saved on the module's internal state. To provide the temporal context
+  for the value updates, this module requires an explicit call to
+  `advance_clock` method.
+
+  Holds the state of a `FunctionalTimeOffsetDiagnostic`, which describes the
+  constructor arguments, in its variables.
+
+  Attributes:
+    dt_mod_freq: Time since the last interval update.
+    latest_update: The most recent values from `__call__`.
+    past_values: The stored values for each `resolution` step into the past.
+  """
+
+  dt_mod_freq: typing.Diagnostic = nnx.data(init=False)
+  latest_update: dict[str, typing.Diagnostic] = nnx.data(init=False)
+  past_values: dict[str, typing.Diagnostic] = nnx.data(init=False)
+
+  def __post_init__(self):
+    super().__post_init__()
+    state = self.initial_state()
+    variables = lambda fields: {k: Diagnostic(v) for k, v in fields.items()}
+    self.dt_mod_freq = typing.Diagnostic(state.dt_mod_freq)
+    self.latest_update = variables(state.latest_update)
+    self.past_values = variables(state.past_values)
 
   def reset_diagnostic_state(self):
     """Resets the internal diagnostic state."""
@@ -668,53 +818,35 @@ class TimeOffsetDiagnostic(TemporalDiagnosticModule):
       self.latest_update[k].set_value(zeros_like(self.latest_update[k]))
       self.past_values[k].set_value(zeros_like(self.past_values[k]))
 
+  def _state(self) -> TimeOffsetDiagnosticState:
+    """Returns the state held in the variables of this module."""
+    values = lambda variables: {k: v.get_value() for k, v in variables.items()}
+    return TimeOffsetDiagnosticState(
+        dt_mod_freq=self.dt_mod_freq.get_value(),
+        latest_update=values(self.latest_update),
+        past_values=values(self.past_values),
+    )
+
+  def _set_state(self, state: TimeOffsetDiagnosticState) -> None:
+    """Writes `state` to the variables of this module."""
+    self.dt_mod_freq.set_value(state.dt_mod_freq)
+    for k, v in state.latest_update.items():
+      self.latest_update[k].set_value(v)
+    for k, v in state.past_values.items():
+      self.past_values[k].set_value(v)
+
   def advance_clock(self, inputs, *args, **kwargs):
     """Advances the internal clock and updates past values."""
     del args, kwargs  # unused.
-    timedelta = _get_timedelta(inputs, self.default_timedelta)
-    dt = self.dt_mod_freq.get_value() + timedelta
-    new_dt, is_update_step = _update_clock(dt, self.resolution)
-    self.dt_mod_freq.set_value(new_dt)
-
-    for k in self.extract_coords:
-      past = self.past_values[k].get_value()
-      latest = self.latest_update[k].get_value()
-
-      def _update_past(past, latest):
-        updated = jnp.concatenate([past[1:], latest[None]])
-        return jnp.where(is_update_step, updated, past)
-
-      past = past.untag(self.offset_axis)
-      update_past = cx.cmap(_update_past, out_axes=past.dims)
-      updated_past = update_past(past, latest).tag(self.offset_axis)
-      self.past_values[k].set_value(updated_past)
+    self._set_state(self.clock_advanced_state(self._state(), inputs))
 
   def diagnostic_values(self) -> typing.Pytree:
     """Returns formatted diagnostics computed from the internal module state."""
-    values = {}
-    periods = self.periods
-    for key_suffix, offset in self._offsets.items():
-      target_period = offset // self.resolution
-      index = periods - int(target_period)
-      for k, v in self.past_values.items():
-        field = v.get_value()
-        # pylint: disable=cell-var-from-loop
-        selected = cx.cmap(lambda x: x[index])(field.untag(self.offset_axis))
-        # pylint: enable=cell-var-from-loop
-        out_key = f'{k}_{key_suffix}' if key_suffix else k
-        out_key = self.output_mapping.get(out_key, out_key)
-        values[out_key] = selected
-
-    if self.include_dt_offset:
-      values['timedelta_since_sub_interval'] = self.dt_mod_freq.get_value()
-    return values
+    return self.values_of_state(self._state())
 
   def __call__(self, inputs, *args, **kwargs):
     """Updates the internal module state from the inputs."""
-    diagnostics = self.extract(inputs, *args, **kwargs)
-    for k, v in diagnostics.items():
-      if k in self.extract_coords:
-        self.latest_update[k].set_value(v)
+    self._set_state(self.updated_state(self._state(), inputs, *args, **kwargs))
 
 
 @nnx.dataclass

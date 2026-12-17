@@ -857,6 +857,107 @@ class DiagnosticsTest(parameterized.TestCase):
     expected = cx.field(jnp.array([2.0]), y_coord)
     cx.testing.assert_fields_allclose(actual['increasing'], expected)
 
+  def test_cumulative_diagnostic_state_held_by_caller(self):
+    x_coord = cx.SizedAxis('x', 3)
+    extract = lambda x, *args, **kwargs: x
+    diagnostic = diagnostics.FunctionalCumulativeDiagnostic(
+        extract, {'a': x_coord}
+    )
+    with self.subTest('holds_no_state'):
+      state_variables = nnx.state(diagnostic, typing.SimulationVariable)
+      self.assertEmpty(jax.tree.leaves(state_variables))
+    state = diagnostic.initial_state()
+    with self.subTest('initial_state_is_zero'):
+      chex.assert_trees_all_equal(
+          diagnostic.values_of_state(state),
+          {'a': cx.field(jnp.zeros(3), x_coord)},
+      )
+    for i in range(1, 4):
+      value = cx.field(jnp.arange(3.0) * i, x_coord)
+      state = diagnostic.updated_state(state, {'a': value})
+      state = diagnostic.clock_advanced_state(state, {})
+    with self.subTest('holds_sum'):
+      # The values are arange(3) times 1, 2 and 3, which sum to 6 * arange(3).
+      chex.assert_trees_all_equal(
+          diagnostic.values_of_state(state),
+          {'a': cx.field(jnp.arange(3.0) * 6, x_coord)},
+      )
+
+  @parameterized.named_parameters(
+      dict(testcase_name='single_offset', options={}),
+      dict(
+          testcase_name='multiple_offsets_renamed',
+          options=dict(
+              offset={
+                  '4h_ago': np.timedelta64(4, 'h'),
+                  '2h_ago': np.timedelta64(2, 'h'),
+              },
+              include_dt_offset=True,
+              output_mapping={'increasing_2h_ago': 'recent'},
+          ),
+      ),
+  )
+  def test_time_offset_diagnostic_state_held_by_caller(self, options):
+    """Stepping a state held by the caller gives the module's own values."""
+    y_coord = cx.SizedAxis('y', 5)
+    extract = lambda x, *args, **kwargs: {'increasing': x['increasing']}
+    kwargs = dict(
+        offset=np.timedelta64(4, 'h'),
+        resolution=np.timedelta64(2, 'h'),
+        default_timedelta=np.timedelta64(1, 'h'),
+    )
+    diagnostic = diagnostics.TimeOffsetDiagnostic(
+        extract, {'increasing': y_coord}, **(kwargs | options)
+    )
+    module_state_before = nnx.state(diagnostic)
+    inputs = [
+        {'increasing': cx.field(jnp.ones(5) * i, y_coord)} for i in range(9)
+    ]
+
+    state = diagnostic.initial_state()
+    with self.subTest('initial_state_is_reset_state'):
+      diagnostic.reset_diagnostic_state()
+      chex.assert_trees_all_equal(
+          diagnostic.values_of_state(state), diagnostic.diagnostic_values()
+      )
+    values = []
+    for x in inputs:
+      state = diagnostic.updated_state(state, x)
+      state = diagnostic.clock_advanced_state(state, {})
+      values.append(diagnostic.values_of_state(state))
+    with self.subTest('module_is_unchanged'):
+      chex.assert_trees_all_equal(nnx.state(diagnostic), module_state_before)
+
+    for i, x in enumerate(inputs):
+      diagnostic(x)
+      diagnostic.advance_clock({})
+      with self.subTest(f'step_{i}'):
+        chex.assert_trees_all_equal(values[i], diagnostic.diagnostic_values())
+
+  def test_time_offset_diagnostic_state_held_by_caller_expected_values(self):
+    y_coord = cx.SizedAxis('y', 5)
+    extract = lambda x, *args, **kwargs: {'increasing': x['increasing']}
+    diagnostic = diagnostics.FunctionalTimeOffsetDiagnostic(
+        extract,
+        {'increasing': y_coord},
+        offset=np.timedelta64(2, 'h'),
+        resolution=np.timedelta64(1, 'h'),
+    )
+    with self.subTest('holds_no_state'):
+      state_variables = nnx.state(diagnostic, typing.SimulationVariable)
+      self.assertEmpty(jax.tree.leaves(state_variables))
+    state = diagnostic.initial_state()
+    one_hour = {'timedelta': jdt.to_timedelta(1, 'h')}
+    for i in range(1, 6):
+      value = cx.field(jnp.ones(5) * i, y_coord)
+      state = diagnostic.updated_state(state, {'increasing': value})
+      state = diagnostic.clock_advanced_state(state, one_hour)
+    # The hourly values are 1 to 5, so the value two hours before the last is 3.
+    cx.testing.assert_fields_allclose(
+        diagnostic.values_of_state(state)['increasing'],
+        cx.field(jnp.ones(5) * 3.0, y_coord),
+    )
+
   def test_time_offset_resolution_not_int_seconds_raises_error(self):
     with self.assertRaisesRegex(
         ValueError, 'resolution must be an integer number of seconds'

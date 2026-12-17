@@ -154,7 +154,7 @@ def sliced_dynamic_inputs(
 
   Returns:
     Each variable at the most recent time of the dataset that is not after
-    `time`.
+    `time`, or at the first time of the dataset if `time` precedes it.
   """
   if observation_key not in dynamic_inputs:
     raise _missing_key_error(observation_key, dynamic_inputs)
@@ -175,7 +175,9 @@ def dynamic_inputs_spec(
     observation_key: Key of the dataset.
     keys_to_coords: Coordinates of the variables read, without the
       `timedelta` axis of the dataset.
-    optional: Whether the dataset may be absent.
+    optional: Whether the specification allows the dataset to be absent.
+      `sliced_dynamic_inputs` still raises for an absent dataset; a caller
+      that allows absence must handle it before slicing.
 
   Returns:
     Specification of the variables and of `time`, by observation key.

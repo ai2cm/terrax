@@ -15,6 +15,8 @@
 
 """Tests of inputs with a context, and of transforms called with them."""
 
+import functools
+
 from absl.testing import absltest
 import chex
 import coordax as cx
@@ -24,7 +26,11 @@ import numpy as np
 from terrax.core import contexts
 from terrax.core import diagnostics
 from terrax.core import feature_transforms
+from terrax.core import learned_transforms
 from terrax.core import observation_operators
+from terrax.core import pytree_utils
+from terrax.core import standard_layers
+from terrax.core import towers
 from terrax.core import transforms
 
 
@@ -237,6 +243,43 @@ class CallWithInputsTest(absltest.TestCase):
     chex.assert_trees_all_equal(extracted, {'noise': _field(7.0)})
     with self.assertRaisesRegex(ValueError, 'not in the context'):
       extract({}, prognostics=inputs.fields)
+
+  def test_tower_is_built_for_and_reads_context_of_inputs_transform(self):
+    c, out = cx.SizedAxis('c', 2), cx.SizedAxis('out', 4)
+    field = lambda value: cx.field(np.full((2, 3), value, np.float32), c, _x())
+    fields = {'a': field(1.0)}
+    context = contexts.Context(randomness={'noise': field(7.0)})
+    build = functools.partial(
+        learned_transforms.ForwardTowerTransform.build_using_factories,
+        input_shapes=pytree_utils.shape_structure(fields),
+        target_split_axes={'y': out},
+        tower_factory=functools.partial(
+            towers.ForwardTower.build_using_factories,
+            inputs_in_dims=('d',),
+            out_dims=('d',),
+            neural_net_factory=functools.partial(
+                standard_layers.Mlp.uniform, hidden_size=6, hidden_layers=2
+            ),
+        ),
+        concat_dims=('c',),
+        inputs_transform=transforms.Sequential(
+            [transforms.MergeFromSource(_noise_reader())]
+        ),
+        rngs=nnx.Rngs(0),
+    )
+    with self.assertRaisesRegex(ValueError, 'not in the context'):
+      build()
+    tower = build(context_shapes=pytree_utils.shape_structure(context))
+    outputs = tower.call_with_inputs(contexts.Inputs(fields, context))
+    self.assertIs(outputs.context, context)
+    self.assertEqual(list(outputs.fields), ['y'])
+    self.assertEqual(outputs.fields['y'].dims, ('out', 'x'))
+    # The network is of both `a` and the noise: its output follows the noise.
+    other = contexts.Context(randomness={'noise': field(-7.0)})
+    other_outputs = tower.call_with_inputs(contexts.Inputs(fields, other))
+    self.assertFalse(
+        np.array_equal(outputs.fields['y'].data, other_outputs.fields['y'].data)
+    )
 
   def test_output_shapes_with_inputs(self):
     shapes = _noise_reader().output_shapes_with_inputs(_inputs(a=1.0))

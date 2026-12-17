@@ -108,10 +108,9 @@ class TransformABC(nnx.Module, abc.ABC):
       self, input_shapes: contexts.Inputs
   ) -> dict[str, cx.Field]:
     """Returns shapes of the fields `call_with_inputs` returns."""
-    call_dispatch = lambda transform, inputs: transform.call_with_inputs(
-        inputs
-    ).fields
-    return nnx.eval_shape(call_dispatch, self, input_shapes)
+    return contexts.output_shapes_with_context(
+        self, input_shapes.fields, input_shapes.context
+    )
 
   def __init_subclass__(cls, pytree: bool = False, **kwargs):
     super().__init_subclass__(pytree=pytree, **kwargs)

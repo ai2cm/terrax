@@ -33,6 +33,7 @@ import dataclasses
 from typing import Any, Callable
 
 import coordax as cx
+from flax import nnx
 import jax
 
 
@@ -106,3 +107,14 @@ def observe_with_context(
   if observe_with_inputs is None:
     return operator.observe(fields, query)
   return observe_with_inputs(Inputs(fields, context), query)
+
+
+def output_shapes_with_context(
+    transform: Callable[[dict[str, cx.Field]], dict[str, cx.Field]],
+    input_shapes: dict[str, cx.Field],
+    context_shapes: Context,
+) -> dict[str, cx.Field]:
+  """Returns shapes of the fields `call_with_context` returns."""
+  return nnx.eval_shape(
+      call_with_context, transform, input_shapes, context_shapes
+  )

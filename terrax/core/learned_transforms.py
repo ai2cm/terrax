@@ -141,6 +141,7 @@ class ForwardTowerTransform(transforms.ContextTransformABC, nnx.Module):
       feature_sharding_schema: str | None = None,
       result_sharding_schema: str | None = None,
       *,
+      context_shapes: contexts.Context | None = None,
       mesh: parallelism.Mesh | None = None,
       rngs,
   ):
@@ -155,6 +156,8 @@ class ForwardTowerTransform(transforms.ContextTransformABC, nnx.Module):
       out_transform: Optional transform applied to module outputs.
       feature_sharding_schema: Optional features sharding schema.
       result_sharding_schema: Optional result sharding schema.
+      context_shapes: Shapes of the context `inputs_transform` reads, when the
+        transform is called by a model whose state is held by the caller.
       mesh: The `parallelism.Mesh` used for sharding.
       rngs: Random number generators for tower initialization.
 
@@ -167,7 +170,11 @@ class ForwardTowerTransform(transforms.ContextTransformABC, nnx.Module):
       inputs_transform = transforms.Identity()
     if out_transform is None:
       out_transform = transforms.Identity()
-    in_shapes = inputs_transform.output_shapes(input_shapes)
+    if context_shapes is None:
+      context_shapes = contexts.Context()
+    in_shapes = contexts.output_shapes_with_context(
+        inputs_transform, input_shapes, context_shapes
+    )
     in_field_shape = nnx.eval_shape(
         lambda s: _concat_fields(s, concat_dims),
         in_shapes,

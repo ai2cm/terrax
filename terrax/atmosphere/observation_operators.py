@@ -44,6 +44,11 @@ class StandardVariablesObservationOperator(
   constant extrapolation strategies. If `observation_correction` mapping is
   specified, an additional correction is added to the predicted observations in
   lon-lat space.
+
+  By default every input other than `time` is part of the state that is
+  converted. If `state_keys` is set, only those inputs are converted, and the
+  remaining inputs are passed to `observation_correction` alone, such as
+  features it reads that a caller computes outside of the operator.
   """
 
   ylm_map: spherical_harmonics.FixedYlmMapping
@@ -63,6 +68,11 @@ class StandardVariablesObservationOperator(
   pressure_interpolation_space: Literal['direct', 'log'] = dataclasses.field(
       kw_only=True, default='direct'
   )
+  # Names of the inputs that make up the state. If None, every input other than
+  # `time`. Other inputs are passed to `observation_correction` only.
+  state_keys: tuple[str, ...] | None = dataclasses.field(
+      kw_only=True, default=None
+  )
 
   def observe(
       self,
@@ -72,7 +82,9 @@ class StandardVariablesObservationOperator(
     """Observes fields in `query` on pressure/lon/lat coords from YLM `inputs`.
 
     Args:
-      inputs: A dictionary of fields in spherical harmonic representation.
+      inputs: A dictionary of fields in spherical harmonic representation, and
+        of any other inputs of `observation_correction` if `state_keys` is
+        set.
       query: A dictionary specifying coordinates of the queried fields.
 
     Returns:
@@ -80,8 +92,12 @@ class StandardVariablesObservationOperator(
     """
     inputs = copy.copy(inputs)  # avoid mutating inputs.
     time = inputs.pop('time')
+    if self.state_keys is None:
+      state = inputs
+    else:
+      state = {k: inputs[k] for k in self.state_keys}
     interpolated = state_conversion.primitive_equations_to_uvtz(
-        inputs=inputs,
+        inputs=state,
         ylm_map=self.ylm_map,
         levels=self.levels,
         orography=self.orography,  # pyrefly: ignore[bad-argument-type]
@@ -101,10 +117,9 @@ class StandardVariablesObservationOperator(
       correction = self.mesh.with_sharding_constraint(correction, 'horizontal')
       add_fn = lambda x, y: x + y if y is not None else x
       interpolated = {
-          k: add_fn(v, correction.get(k, None))
-          for k, v in interpolated.items()
+          k: add_fn(v, correction.get(k, None)) for k, v in interpolated.items()
       }
 
     return observation_operators.DataObservationOperator(
         interpolated | {'time': time}
-    ).observe(inputs, query)
+    ).observe(state, query)

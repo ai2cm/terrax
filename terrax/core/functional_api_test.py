@@ -28,8 +28,10 @@ from terrax.core import api
 from terrax.core import coordinates
 from terrax.core import diagnostics
 from terrax.core import dynamic_io
+from terrax.core import feature_transforms
 from terrax.core import functional_api
 from terrax.core import observation_operators
+from terrax.core import transforms
 from terrax.core import typing
 
 _T0 = jdt.Datetime.from_isoformat('2000-01-01')
@@ -276,6 +278,72 @@ class StatefulModelTest(absltest.TestCase):
     _assert_fields_close(
         observed['prognostics']['population'], _full(x, _POPULATION_AFTER_2)
     )
+
+
+class ComponentHelpersTest(absltest.TestCase):
+
+  def _readers(self, x):
+    read = feature_transforms.FunctionalDynamicInputFeatures
+    return [
+        transforms.Sequential([read('modulation', {'modulation': x})]),
+        transforms.Merge({
+            'a': read('modulation', {'modulation': x}),
+            'b': read('other', {'value': cx.Scalar()}),
+        }),
+    ]
+
+  def test_read_dynamic_input_coords_merges_declarations(self):
+    x = _x()
+    self.assertEqual(
+        functional_api.read_dynamic_input_coords(self._readers(x)),
+        {'modulation': {'modulation': x}, 'other': {'value': cx.Scalar()}},
+    )
+
+  def test_read_dynamic_input_coords_rejects_conflicting_coords(self):
+    read = feature_transforms.FunctionalDynamicInputFeatures
+    readers = [
+        read('modulation', {'modulation': _x()}),
+        read('modulation', {'modulation': cx.SizedAxis('x', 4)}),
+    ]
+    with self.assertRaisesRegex(ValueError, "'modulation' of 'modulation'"):
+      functional_api.read_dynamic_input_coords(readers)
+
+  def test_sliced_dynamic_inputs_are_those_at_time(self):
+    x = _x()
+    reader = feature_transforms.FunctionalDynamicInputFeatures(
+        'modulation', {'modulation': x}
+    )
+    for hours, expected in zip(range(3), _MODULATION):
+      with self.subTest(hours=hours):
+        time = cx.field(
+            _T0 + jdt.Timedelta.from_timedelta64(np.timedelta64(hours, 'h'))
+        )
+        sliced = functional_api.sliced_dynamic_inputs(
+            [reader], _dynamic_inputs(x), time
+        )
+        self.assertEqual(list(sliced), ['modulation'])
+        np.testing.assert_array_equal(
+            sliced['modulation']['modulation'].data, np.full(3, expected)
+        )
+
+  def test_check_holds_no_state(self):
+    x = _x()
+    with self.subTest('stateless'):
+      functional_api.check_holds_no_state(
+          transforms.Sequential(self._readers(x)), 'component'
+      )
+    with self.subTest('diagnostic'):
+      stateful = diagnostics.CumulativeDiagnostic(
+          extract=_population, extract_coords={'total': x}
+      )
+      with self.assertRaisesRegex(ValueError, 'component holds state at'):
+        functional_api.check_holds_no_state(stateful, 'component')
+    with self.subTest('dynamic_input'):
+      stateful = dynamic_io.DynamicInputSlice(
+          {'modulation': x}, observation_key='modulation'
+      )
+      with self.assertRaisesRegex(ValueError, 'component holds state at'):
+        functional_api.check_holds_no_state(stateful, 'component')
 
 
 if __name__ == '__main__':

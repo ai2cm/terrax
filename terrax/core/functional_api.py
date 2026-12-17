@@ -16,10 +16,11 @@
 
 A `FunctionalModel` holds parameters and no simulation state: its methods take
 the state as an argument and return the new state. The model is the only code
-that builds a state. Its components are not given the state; the model reads
-from it the values they need (prognostics, samples of random processes, values
-of diagnostics, dynamic inputs at the time of the state) and passes those in
-their inputs.
+that builds a state. Its components are not given the state; the model calls
+them with `contexts.Inputs`: the fields they would be given by a stateful model
+and a `contexts.Context` of the values they would read from state held in
+modules (dynamic inputs at the time of the state, samples of random processes,
+values of diagnostics).
 
 `StatefulModel` holds the state of a `FunctionalModel` in variables and
 implements `api.Model` with it, so that the code written against `api.Model`
@@ -30,6 +31,7 @@ model unchanged. It is the only class of such a model that holds state.
 from __future__ import annotations
 
 import abc
+from collections.abc import Iterable
 
 import coordax as cx
 from flax import nnx
@@ -38,9 +40,11 @@ import jax.numpy as jnp
 import jax_datetime as jdt
 import numpy as np
 from terrax.core import api
+from terrax.core import contexts
 from terrax.core import coordinates
 from terrax.core import data_specs
 from terrax.core import dynamic_io
+from terrax.core import feature_transforms
 from terrax.core import module_utils
 from terrax.core import typing
 
@@ -48,6 +52,92 @@ DynamicInputs = dict[str, dict[str, cx.Field]]
 # Prognostics by name, and the states of the random processes and of the
 # diagnostics of a model by the name the model gives each.
 State = typing.SimulationState[dict[str, typing.Pytree]]
+
+
+def read_dynamic_input_coords(
+    modules: Iterable[nnx.Module],
+) -> dict[str, dict[str, cx.Coordinate]]:
+  """Returns coordinates of the dynamic inputs that `modules` read.
+
+  Args:
+    modules: Components whose `FunctionalDynamicInputFeatures` declare the
+      dynamic inputs they read from their context.
+
+  Returns:
+    Coordinates at one time, without the `timedelta` axis of the dataset, by
+    the key of the dataset and by name.
+  """
+  coords: dict[str, dict[str, cx.Coordinate]] = {}
+  for module in modules:
+    for reader in module_utils.retrieve_subclass_modules(
+        module, feature_transforms.FunctionalDynamicInputFeatures
+    ):
+      dataset = coords.setdefault(reader.observation_key, {})
+      for name, coord in reader.keys_to_coords.items():
+        if dataset.setdefault(name, coord) != coord:
+          raise ValueError(
+              f'Dynamic input {name!r} of {reader.observation_key!r} is read'
+              f' on {dataset[name]} and on {coord}.'
+          )
+  return coords
+
+
+def sliced_dynamic_inputs(
+    modules: Iterable[nnx.Module],
+    dynamic_inputs: DynamicInputs,
+    time: cx.Field,
+) -> DynamicInputs:
+  """Returns the dynamic inputs that `modules` read, at `time`.
+
+  Args:
+    modules: Components, see `read_dynamic_input_coords`.
+    dynamic_inputs: Datasets of dynamic inputs covering `time`.
+    time: Time to slice the dynamic inputs at.
+
+  Returns:
+    The most recent values at `time`, for `contexts.Context.dynamic_inputs`.
+  """
+  return {
+      key: dynamic_io.sliced_dynamic_inputs(
+          dynamic_inputs, key, keys_to_coords, time
+      )
+      for key, keys_to_coords in read_dynamic_input_coords(modules).items()
+  }
+
+
+def check_holds_no_state(module: nnx.Module, component: str) -> None:
+  """Raises if `module` holds simulation state or dynamic inputs.
+
+  Nothing sets the dynamic inputs of a component of a functional model,
+  samples or advances its random processes or resets its diagnostics. The
+  model passes the values a component reads in `contexts.Inputs` instead.
+
+  Args:
+    module: Component of a functional model.
+    component: Description of `module` used in errors.
+  """
+  state = nnx.state(
+      module, nnx.Any(typing.SimulationVariable, typing.DynamicInput)
+  )
+  leaves = jax.tree_util.tree_leaves_with_path(
+      state, is_leaf=lambda x: isinstance(x, nnx.Variable)
+  )
+  paths = sorted(
+      '/'.join(
+          str(getattr(k, 'key', getattr(k, 'idx', k)))
+          for k in path
+          if not isinstance(k, jax.tree_util.GetAttrKey)
+      )
+      for path, _ in leaves
+  )
+  if paths:
+    raise ValueError(
+        f'{component} holds state at {paths}, which nothing sets or advances.'
+        ' Read dynamic inputs, random samples and diagnostic values from the'
+        ' context of the inputs, with `FunctionalDynamicInputFeatures`,'
+        ' `FunctionalRandomnessFeatures` and'
+        ' `FunctionalDiagnosticValueFeatures`.'
+    )
 
 
 class FunctionalModel(nnx.Module, abc.ABC):

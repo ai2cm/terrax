@@ -601,6 +601,24 @@ class BatchGaussianRandomFieldTest(BaseSphericalHarmonicRandomProcessTest):
         rngs=nnx.Rngs(0),
     )
 
+  def _make_functional_grf(
+      self,
+      variances,
+      correlation_lengths,
+      correlation_times,
+  ):
+    axis = cx.SizedAxis('grf', len(variances))
+    cls = random_processes.FunctionalVectorizedGaussianRandomField
+    return cls.construct(
+        ylm_map=self.ylm_map,
+        dt=self.dt,
+        sim_units=self.sim_units,
+        axis=axis,
+        correlation_times=correlation_times,
+        correlation_lengths=correlation_lengths,
+        variances=variances,
+    )
+
   @parameterized.named_parameters(
       dict(
           testcase_name='reasonable_corrs',
@@ -772,6 +790,48 @@ class BatchGaussianRandomFieldTest(BaseSphericalHarmonicRandomProcessTest):
           if x == nnx.Param
       )
       self.assertEqual(actual_count, expected_count)
+
+  def test_state_held_by_caller_matches_state_held_by_module(self):
+    """Stepping a state held by the caller gives the module's own values."""
+    scales = ((1.0, 2.7), (0.15, 0.2), (1, 2.1))
+    functional = self._make_functional_grf(*scales)
+    with self.subTest('functional_holds_no_state'):
+      state_variables = nnx.state(functional, typing.SimulationVariable)
+      self.assertEmpty(jax.tree.leaves(state_variables))
+    rng = cx.field(jax.random.key(3))
+    states = [functional.initial_state(rng)]
+    for _ in range(3):
+      states.append(functional.advanced_state(states[-1]))
+
+    grf = self._make_grf(*scales)
+    grf.unconditional_sample(rng)
+    for i, state in enumerate(states):
+      with self.subTest(f'step_{i}'):
+        for coord in [None, self.ylm_map.ylm_grid, self.ylm_map.lon_lat_grid]:
+          cx_testing.assert_fields_equal(
+              functional.values_of_state(state, coord), grf.state_values(coord)
+          )
+      grf.advance()
+
+  def test_state_held_by_caller_evolves(self):
+    grf = self._make_functional_grf((1.0, 2.7), (0.15, 0.2), (1, 2.1))
+    state = grf.initial_state(cx.field(jax.random.key(3)))
+    other = grf.initial_state(cx.field(jax.random.key(4)))
+    advanced = grf.advanced_state(state)
+    with self.subTest('initial_state_depends_on_key'):
+      self.assertFalse(np.array_equal(state.core.data, other.core.data))
+    with self.subTest('advancing_counts_steps_and_keeps_key'):
+      self.assertEqual(int(state.rng_step.data), 0)
+      self.assertEqual(int(advanced.rng_step.data), 1)
+      chex.assert_trees_all_equal(advanced.state_rng, state.state_rng)
+    with self.subTest('advancing_changes_values'):
+      self.assertFalse(np.array_equal(state.core.data, advanced.core.data))
+    with self.subTest('values_have_coordinates_of_the_process'):
+      axis = cx.SizedAxis('grf', 2)
+      self.assertEqual(
+          grf.values_of_state(state).coordinate,
+          cx.coords.compose(axis, self.ylm_map.lon_lat_grid),
+      )
 
   def test_init_under_jit(self):
     """Tests that random process can be initialized under jit."""

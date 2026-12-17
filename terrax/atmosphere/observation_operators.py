@@ -117,7 +117,8 @@ class StandardVariablesObservationOperator(
       correction = self.mesh.with_sharding_constraint(correction, 'horizontal')
       add_fn = lambda x, y: x + y if y is not None else x
       interpolated = {
-          k: add_fn(v, correction.get(k, None)) for k, v in interpolated.items()
+          k: add_fn(v, correction.get(k, None))
+          for k, v in interpolated.items()
       }
 
     return observation_operators.DataObservationOperator(

@@ -133,6 +133,62 @@ def _slice(
   return outputs
 
 
+def sliced_dynamic_inputs(
+    dynamic_inputs: dict[str, dict[str, cx.Field]],
+    observation_key: str,
+    keys_to_coords: dict[str, cx.Coordinate],
+    time: cx.Field,
+) -> typing.Fields:
+  """Returns variables of a dataset of dynamic inputs at the specified time.
+
+  Gives what a `DynamicInputSlice` of `keys_to_coords` and `observation_key`
+  returns for `time` after `update_dynamic_inputs(dynamic_inputs)`, for a
+  caller that holds the dynamic inputs itself.
+
+  Args:
+    dynamic_inputs: Datasets by observation key.
+    observation_key: Key of the dataset to slice.
+    keys_to_coords: Coordinates of the variables to return, without the
+      `timedelta` axis of the dataset.
+    time: The time to slice at.
+
+  Returns:
+    Each variable at the most recent time of the dataset that is not after
+    `time`.
+  """
+  if observation_key not in dynamic_inputs:
+    raise _missing_key_error(observation_key, dynamic_inputs)
+  available_time, data = _time_and_data(
+      dynamic_inputs[observation_key], observation_key, keys_to_coords
+  )
+  return _slice(available_time, data, time)
+
+
+def dynamic_inputs_spec(
+    observation_key: str,
+    keys_to_coords: dict[str, cx.Coordinate],
+    optional: bool = False,
+) -> dict[str, dict[str, cx.Coordinate | data_specs.CoordLikeSpec]]:
+  """Returns the specification of the data `sliced_dynamic_inputs` reads.
+
+  Args:
+    observation_key: Key of the dataset.
+    keys_to_coords: Coordinates of the variables read, without the
+      `timedelta` axis of the dataset.
+    optional: Whether the dataset may be absent.
+
+  Returns:
+    Specification of the variables and of `time`, by observation key.
+  """
+  wrap = data_specs.OptionalSpec if optional else lambda c: c
+  specs = {
+      k: wrap(data_specs.CoordSpec.with_any_timedelta(v))
+      for k, v in keys_to_coords.items()
+  }
+  specs['time'] = wrap(data_specs.CoordSpec.with_any_timedelta(cx.Scalar()))
+  return {observation_key: specs}
+
+
 class DynamicInputSlice(DynamicInputModule):
   """Exposes inputs from the most recent available time slice."""
 
@@ -181,13 +237,6 @@ class DynamicInputSlice(DynamicInputModule):
       self,
   ) -> dict[str, dict[str, cx.Coordinate | data_specs.CoordLikeSpec]]:
     """Returns coordinate specification of the data this module ingests."""
-    if self.optional_dynamic_spec:
-      wrap = data_specs.OptionalSpec
-    else:
-      wrap = lambda c: c
-    specs = {
-        k: wrap(data_specs.CoordSpec.with_any_timedelta(v))
-        for k, v in self.keys_to_coords.items()
-    }
-    specs['time'] = wrap(data_specs.CoordSpec.with_any_timedelta(cx.Scalar()))
-    return {self.observation_key: specs}
+    return dynamic_inputs_spec(
+        self.observation_key, self.keys_to_coords, self.optional_dynamic_spec
+    )

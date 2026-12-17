@@ -141,7 +141,7 @@ class StencilFeatures(transforms.PytreeTransformABC):
       roll_fn = cx.cpmap(functools.partial(jnp.roll, shift=-shift))
       name = self.key if shift == 0 else f'{self.key}{shift:+d}'
       features[name] = roll_fn(x).tag(self.coord)
-    return contexts.like(inputs, features)
+    return features
 
 
 @nnx.dataclass
@@ -800,8 +800,8 @@ class NamedNoiseLinearParameterization(nnx.Module):
       dt: float,
   ) -> cx.Field:
     return _stochastic_linear_update(
-        prognostics['x'],
-        contexts.context_of(prognostics, self).randomness[self.noise_key],
+        prognostics.fields['x'],
+        prognostics.context.randomness[self.noise_key],
         self.b0,
         self.b1,
         self.noise_amplitude,

@@ -75,7 +75,7 @@ def _concat_fields(
 
 
 @nnx.dataclass
-class ForwardTowerTransform(transforms.TransformABC, nnx.Module):
+class ForwardTowerTransform(transforms.ContextTransformABC, nnx.Module):
   """Transforms fields with ForwardTower and splits the output to fields.
 
   Attributes:
@@ -104,12 +104,16 @@ class ForwardTowerTransform(transforms.TransformABC, nnx.Module):
       kw_only=True, default_factory=parallelism.default_mesh
   )
 
-  def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
+  def call_with_inputs(self, inputs: contexts.Inputs) -> contexts.Inputs:
+    context = inputs.context
+    inputs = inputs.fields
     tower_in_dims = self.tower.inputs_in_dims
     in_c = tower_in_dims[0]  # convention: first dim is the input channel.
     out_c = self.tower.out_dims[0]  # convention: first dim is output channel.
     apply_sharding = self.mesh.with_sharding_constraint
-    features = dict(self.inputs_transform(inputs))
+    features = contexts.call_with_context(
+        self.inputs_transform, inputs, context
+    )
     features = apply_sharding(features, self.feature_sharding_schema)
     # Concatenating features and passing them through the tower.
     in_field = _concat_fields(features, self.concat_dims)
@@ -120,7 +124,10 @@ class ForwardTowerTransform(transforms.TransformABC, nnx.Module):
         out_field, out_c, self.target_split_axes
     )
     out_fields = apply_sharding(out_fields, self.result_sharding_schema)
-    return self.out_transform(contexts.like(inputs, out_fields))
+    return contexts.Inputs(
+        contexts.call_with_context(self.out_transform, out_fields, context),
+        context,
+    )
 
   @classmethod
   def build_using_factories(
@@ -181,7 +188,7 @@ class ForwardTowerTransform(transforms.TransformABC, nnx.Module):
 
 
 @nnx.dataclass
-class RecurrentTowerTransform(transforms.TransformABC, nnx.Module):
+class RecurrentTowerTransform(transforms.ContextTransformABC, nnx.Module):
   """Transforms fields with RecurrentTower and splits the output to fields.
 
   Attributes:
@@ -210,9 +217,13 @@ class RecurrentTowerTransform(transforms.TransformABC, nnx.Module):
   result_sharding_schema: str | None = None
   mesh: parallelism.Mesh = nnx.static(kw_only=True)
 
-  def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
+  def call_with_inputs(self, inputs: contexts.Inputs) -> contexts.Inputs:
+    context = inputs.context
+    inputs = inputs.fields
     apply_sharding = self.mesh.with_sharding_constraint
-    in_features_with_state = dict(self.inputs_transform(inputs))
+    in_features_with_state = contexts.call_with_context(
+        self.inputs_transform, inputs, context
+    )
     in_features_with_state = apply_sharding(
         in_features_with_state, self.feature_sharding_schema
     )
@@ -228,14 +239,16 @@ class RecurrentTowerTransform(transforms.TransformABC, nnx.Module):
     out_fields = field_utils.split_field_axis(
         out_field, out_c, self.target_split_axes
     )
-    out_fields = dict(self.out_transform(contexts.like(inputs, out_fields)))
+    out_fields = contexts.call_with_context(
+        self.out_transform, out_fields, context
+    )
 
     out_carry = (out_carry,) if cx.is_field(out_carry) else out_carry
     for key, val in zip(self.state_keys, out_carry):
       out_fields[key] = val
 
     out_fields = apply_sharding(out_fields, self.result_sharding_schema)
-    return contexts.like(inputs, out_fields)
+    return contexts.Inputs(out_fields, context)
 
   @classmethod
   def build_using_factories(
@@ -302,7 +315,7 @@ class RecurrentTowerTransform(transforms.TransformABC, nnx.Module):
 
 
 @nnx.dataclass
-class TransformerTowerTransform(transforms.TransformABC, nnx.Module):
+class TransformerTowerTransform(transforms.ContextTransformABC, nnx.Module):
   """Transforms fields with TransformerTower and splits the output to fields.
 
   Attributes:
@@ -342,7 +355,9 @@ class TransformerTowerTransform(transforms.TransformABC, nnx.Module):
       kw_only=True, default_factory=parallelism.default_mesh
   )
 
-  def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
+  def call_with_inputs(self, inputs: contexts.Inputs) -> contexts.Inputs:
+    context = inputs.context
+    inputs = inputs.fields
     feature_schema = self.feature_sharding_schema
     result_schema = self.result_sharding_schema
     with_features_sharding = lambda x: self.mesh.with_sharding_constraint(
@@ -358,20 +373,26 @@ class TransformerTowerTransform(transforms.TransformABC, nnx.Module):
     def f_combine(f: dict[str, cx.Field] | None, dims):
       if not f:
         return None
-      f = with_features_sharding(dict(f))
+      f = with_features_sharding(f)
       return _concat_fields(f, dims).tag(in_c)
 
-    x = f_combine(self.inputs_transform(inputs), self.concat_dims)
-    z = f_combine(self.latents_transform(inputs), z_mask_concat_dims)
+    call = lambda transform: contexts.call_with_context(
+        transform, inputs, context
+    )
+    x = f_combine(call(self.inputs_transform), self.concat_dims)
+    z = f_combine(call(self.latents_transform), z_mask_concat_dims)
     mask_concat_dims = self.latents_concat_dims or self.concat_dims
-    mask = f_combine(self.mask_values_transform(inputs), mask_concat_dims)
+    mask = f_combine(call(self.mask_values_transform), mask_concat_dims)
     out_field = self.tower(inputs=x, latents=z, mask=mask)
 
     out_fields = field_utils.split_field_axis(
         out_field, out_c, self.target_split_axes
     )
     out_fields = with_results_sharding(out_fields)
-    return self.out_transform(contexts.like(inputs, out_fields))
+    return contexts.Inputs(
+        contexts.call_with_context(self.out_transform, out_fields, context),
+        context,
+    )
 
   @classmethod
   def build_using_factories(
@@ -446,7 +467,7 @@ class TransformerTowerTransform(transforms.TransformABC, nnx.Module):
 
 
 @nnx.dataclass
-class LandSeaIceTowersTransform(transforms.TransformABC, nnx.Module):
+class LandSeaIceTowersTransform(transforms.ContextTransformABC, nnx.Module):
   """Combines FieldTowerTransforms for land, sea and sea ice.
 
   Outputs are computed by evaluating ForwardTower for each
@@ -491,20 +512,25 @@ class LandSeaIceTowersTransform(transforms.TransformABC, nnx.Module):
       )
     self.target_split_axes = dict(list(target_split_axes)[0])
 
-  def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
+  def call_with_inputs(self, inputs: contexts.Inputs) -> contexts.Inputs:
+    context = inputs.context
+    inputs = inputs.fields
     # Here we assume NaNs in sea_ice_cover are the superset those in SST.
-    sea_ice_fraction = self.sea_ice_value_transform(inputs)['sea_ice_cover']
+    call = lambda transform: contexts.call_with_context(
+        transform, inputs, context
+    )
+    sea_ice_fraction = call(self.sea_ice_value_transform)['sea_ice_cover']
     # land mask is set to True wherever sea ice cover is not defined.
     land_mask = cx.cmap(jnp.isnan)(sea_ice_fraction)
     sea_ice_fraction = cx.cmap(jnp.nan_to_num)(sea_ice_fraction)
     land_fraction = cx.cmap(jnp.maximum)(
-        self.land_sea_mask_transform(inputs)['land_sea_mask'],
+        call(self.land_sea_mask_transform)['land_sea_mask'],
         land_mask,
     )
     sea_fraction = 1 - land_fraction
-    land_outputs = self.land_transform(inputs)
-    sea_outputs = self.sea_transform(inputs)
-    sea_ice_outputs = self.sea_ice_transform(inputs)
+    land_outputs = call(self.land_transform)
+    sea_outputs = call(self.sea_transform)
+    sea_ice_outputs = call(self.sea_ice_transform)
 
     # weight and combine outputs
     land_weight = land_fraction
@@ -517,4 +543,4 @@ class LandSeaIceTowersTransform(transforms.TransformABC, nnx.Module):
           + sea_outputs[k] * sea_weight
           + sea_ice_outputs[k] * sea_ice_weight
       )
-    return contexts.like(inputs, result)
+    return contexts.Inputs(result, context)

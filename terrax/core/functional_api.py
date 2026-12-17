@@ -17,10 +17,10 @@
 A `FunctionalModel` holds parameters and no simulation state: its methods take
 the state as an argument and return the new state. The model is the only code
 that builds a state. Its components are not given the state; the model calls
-them with `contexts.Inputs`: the fields they would be given by a stateful model
-and a `contexts.Context` of the values they would read from state held in
-modules (dynamic inputs at the time of the state, samples of random processes,
-values of diagnostics).
+them with `contexts.Inputs` (for a transform, through `call_with_inputs`): the
+fields they would be given by a stateful model and a `contexts.Context` of the
+values they would read from state held in modules (dynamic inputs at the time
+of the state, samples of random processes, values of diagnostics).
 
 `StatefulModel` holds the state of a `FunctionalModel` in variables and
 implements `api.Model` with it, so that the code written against `api.Model`
@@ -40,7 +40,6 @@ import jax.numpy as jnp
 import jax_datetime as jdt
 import numpy as np
 from terrax.core import api
-from terrax.core import contexts
 from terrax.core import coordinates
 from terrax.core import data_specs
 from terrax.core import dynamic_io

@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-"""Tests of inputs that carry a context, and of transforms given them."""
+"""Tests of inputs with a context, and of transforms called with them."""
 
 from absl.testing import absltest
 import chex
@@ -22,7 +22,9 @@ from flax import nnx
 import jax
 import numpy as np
 from terrax.core import contexts
+from terrax.core import diagnostics
 from terrax.core import feature_transforms
+from terrax.core import observation_operators
 from terrax.core import transforms
 
 
@@ -46,112 +48,44 @@ def _inputs(**values: float) -> contexts.Inputs:
   return contexts.Inputs({k: _field(v) for k, v in values.items()}, _context())
 
 
-class _ReturnsDict(transforms.TransformABC):
-  """A transform that loses the context of its inputs."""
+class _AddsOne(transforms.TransformABC):
+  """A transform of a dict of fields, as transforms are written."""
 
   def __call__(self, inputs):
     return {k: v + 1 for k, v in inputs.items()}
 
 
+def _noise_reader() -> transforms.Transform:
+  return feature_transforms.FunctionalRandomnessFeatures(['noise'])
+
+
 class InputsTest(absltest.TestCase):
 
-  def test_reads_as_mapping_of_its_fields(self):
+  def test_replace_fields_keeps_context_and_drops_other_fields(self):
     inputs = _inputs(a=1.0, b=2.0)
-    self.assertEqual(list(inputs), ['a', 'b'])
-    self.assertLen(inputs, 2)
-    self.assertIn('a', inputs)
-    self.assertNotIn('noise', inputs)
-    cx.testing.assert_fields_equal(inputs['b'], _field(2.0))
-    chex.assert_trees_all_equal(
-        dict(inputs), {'a': _field(1.0), 'b': _field(2.0)}
-    )
+    replaced = inputs.replace_fields({'c': _field(3.0)})
+    self.assertIs(replaced.context, inputs.context)
+    chex.assert_trees_all_equal(replaced.fields, {'c': _field(3.0)})
+    self.assertEqual(list(inputs.fields), ['a', 'b'])
 
-  def test_fields_is_a_copy(self):
-    inputs = _inputs(a=1.0)
-    inputs.fields['b'] = _field(2.0)
-    self.assertEqual(list(inputs), ['a'])
-
-  def test_union_keeps_context_on_either_side(self):
-    inputs = _inputs(a=1.0, b=2.0)
-    extra = {'b': _field(3.0), 'c': _field(4.0)}
-    for name, merged, expected_b in [
-        ('inputs_first', inputs | extra, 3.0),
-        ('dict_first', extra | inputs, 2.0),
-    ]:
-      with self.subTest(name):
-        self.assertIsInstance(merged, contexts.Inputs)
-        self.assertIs(merged.context, inputs.context)
-        self.assertCountEqual(merged, ['a', 'b', 'c'])
-        cx.testing.assert_fields_equal(merged['b'], _field(expected_b))
-
-  def test_like_returns_what_the_transform_was_given(self):
-    outputs = {'a': _field(1.0)}
-    with self.subTest('dict'):
-      self.assertIs(contexts.like({'b': _field(2.0)}, outputs), outputs)
-    with self.subTest('inputs'):
-      inputs = _inputs(b=2.0)
-      result = contexts.like(inputs, outputs)
-      self.assertIsInstance(result, contexts.Inputs)
-      self.assertIs(result.context, inputs.context)
-      self.assertEqual(list(result), ['a'])
-    with self.subTest('outputs_with_another_context'):
-      other = contexts.Inputs(outputs, contexts.Context())
-      self.assertIs(contexts.like(_inputs(b=2.0), other), other)
-
-  def test_context_of_rejects_dict(self):
-    with self.assertRaisesRegex(TypeError, 'reads the context'):
-      contexts.context_of({'a': _field(1.0)}, object())
-
-  def test_context_maps_as_pytree(self):
-    doubled = jax.tree.map(lambda x: 2 * x, _context())
-    cx.testing.assert_fields_equal(doubled.randomness['noise'], _field(14.0))
+  def test_maps_as_pytree(self):
+    doubled = jax.tree.map(lambda x: 2 * x, _inputs(a=1.0))
+    cx.testing.assert_fields_equal(doubled.fields['a'], _field(2.0))
+    context = doubled.context
+    cx.testing.assert_fields_equal(context.randomness['noise'], _field(14.0))
     cx.testing.assert_fields_equal(
-        doubled.dynamic_inputs['ocean']['sst'], _field(10.0)
+        context.dynamic_inputs['ocean']['sst'], _field(10.0)
     )
+    cx.testing.assert_fields_equal(context.diagnostics['total'], _field(22.0))
 
 
-class TransformsGivenInputsTest(absltest.TestCase):
+class CallWithInputsTest(absltest.TestCase):
 
-  def test_transform_given_dict_returns_dict(self):
-    outputs = transforms.SelectKeys(['a'])({'a': _field(1.0), 'b': _field(2.0)})
-    self.assertIsInstance(outputs, dict)
-    self.assertEqual(list(outputs), ['a'])
-
-  def test_transform_given_inputs_returns_inputs_with_context(self):
-    inputs = _inputs(a=1.0, b=2.0)
-    outputs = transforms.SelectKeys(['a'])(inputs)
-    self.assertIsInstance(outputs, contexts.Inputs)
+  def test_transform_of_fields_keeps_context(self):
+    inputs = _inputs(a=1.0)
+    outputs = _AddsOne().call_with_inputs(inputs)
     self.assertIs(outputs.context, inputs.context)
-    self.assertEqual(list(outputs), ['a'])
-
-  def test_field_transform_given_inputs_returns_inputs_with_context(self):
-    # `ExpandDims` transforms each field, through `FieldTransformABC`.
-    axis = cx.DummyAxis('feature', 1)
-    expand = transforms.ExpandDims(axis=axis, loc=_x())
-    with self.subTest('inputs'):
-      inputs = _inputs(a=1.0)
-      outputs = expand(inputs)
-      self.assertIsInstance(outputs, contexts.Inputs)
-      self.assertIs(outputs.context, inputs.context)
-      self.assertEqual(outputs['a'].dims, ('feature', 'x'))
-    with self.subTest('field'):
-      self.assertEqual(expand(_field(1.0)).dims, ('feature', 'x'))
-
-  def test_stream_norm_given_inputs_matches_dict_and_keeps_context(self):
-    norm = transforms.StreamNorm({'a': cx.Scalar()}, skip_unspecified=True)
-    inputs = _inputs(a=1.0, b=2.0)
-    outputs = norm(inputs)
-    self.assertIsInstance(outputs, contexts.Inputs)
-    self.assertIs(outputs.context, inputs.context)
-    chex.assert_trees_all_equal(dict(outputs), norm(inputs.fields))
-
-  def test_transform_that_loses_context_raises(self):
-    with self.subTest('dict_is_unchecked'):
-      outputs = _ReturnsDict()({'a': _field(1.0)})
-      cx.testing.assert_fields_equal(outputs['a'], _field(2.0))
-    with self.subTest('inputs'):
-      with self.assertRaisesRegex(TypeError, '_ReturnsDict was called with'):
-        _ReturnsDict()(_inputs(a=1.0))
+    chex.assert_trees_all_equal(outputs.fields, {'a': _field(2.0)})
 
   def test_readers_return_values_of_context(self):
     inputs = _inputs(a=1.0)
@@ -160,10 +94,7 @@ class TransformsGivenInputsTest(absltest.TestCase):
             feature_transforms.FunctionalDiagnosticValueFeatures(['total']),
             {'total': _field(11.0)},
         ),
-        'randomness': (
-            feature_transforms.FunctionalRandomnessFeatures(['noise']),
-            {'noise': _field(7.0)},
-        ),
+        'randomness': (_noise_reader(), {'noise': _field(7.0)}),
         'dynamic_inputs': (
             feature_transforms.FunctionalDynamicInputFeatures(
                 'ocean', {'sst': _x()}
@@ -173,7 +104,9 @@ class TransformsGivenInputsTest(absltest.TestCase):
     }
     for name, (reader, expected) in readers.items():
       with self.subTest(name):
-        chex.assert_trees_all_equal(dict(reader(inputs)), expected)
+        outputs = reader.call_with_inputs(inputs)
+        self.assertIs(outputs.context, inputs.context)
+        chex.assert_trees_all_equal(outputs.fields, expected)
 
   def test_readers_raise_on_dict_and_on_missing_value(self):
     readers = {
@@ -197,63 +130,131 @@ class TransformsGivenInputsTest(absltest.TestCase):
         with self.assertRaisesRegex(TypeError, 'reads the context'):
           reader({'a': _field(1.0)})
         with self.assertRaisesRegex(ValueError, 'not in the context'):
-          reader(_inputs(a=1.0))
+          reader.call_with_inputs(_inputs(a=1.0))
 
-  def test_context_reaches_reader_after_transforms_that_drop_fields(self):
-    # No field named `noise` is passed; the reader gets it from the context,
-    # through a selection of keys, a wrapper applied to some keys and a merge.
-    reader = feature_transforms.FunctionalRandomnessFeatures(['noise'])
-    transform = transforms.Sequential([
-        transforms.SelectKeys(['a']),
-        transforms.ApplyToKeys(
+  def test_context_reaches_reader_through_transforms_that_call_transforms(self):
+    # No field named `noise` is passed: the reader gets it from the context.
+    a, b, noise = _field(1.0), _field(2.0), _field(7.0)
+    reader = _noise_reader()
+    select_a = transforms.SelectKeys(['a'])
+    cases = {
+        'sequential': (
             transforms.Sequential([transforms.SelectKeys([]), reader]),
-            keys=['a'],
-            include_remaining=False,
+            {'noise': noise},
+        ),
+        'merge_from_source': (
+            transforms.Sequential(
+                [select_a, transforms.MergeFromSource(reader)]
+            ),
+            {'a': a, 'noise': noise},
+        ),
+        'merge': (
+            transforms.Merge({'kept': select_a, 'read': reader}),
+            {'a': a, 'noise': noise},
+        ),
+        'apply_to_keys': (
+            transforms.ApplyToKeys(reader, keys=['a'], include_remaining=True),
+            {'noise': noise, 'b': b},
+        ),
+        'switch_on_keys': (
+            transforms.SwitchOnKeys(reader, keys='a'),
+            {'noise': noise},
+        ),
+        'entrywise_binary_op': (
+            transforms.EntrywiseBinaryOp(
+                op='add',
+                operand_transform=transforms.Sequential(
+                    [reader, transforms.RenameKeys({'noise': 'a'})]
+                ),
+            ),
+            # a + noise = 1 + 7.
+            {'a': _field(8.0)},
+        ),
+    }
+    inputs = _inputs(a=1.0, b=2.0)
+    for name, (transform, expected) in cases.items():
+      with self.subTest(name):
+        outputs = transform.call_with_inputs(inputs)
+        self.assertIs(outputs.context, inputs.context)
+        chex.assert_trees_all_equal(outputs.fields, expected)
+        # Called with a dict, the transform has no context to pass on.
+        with self.assertRaisesRegex(ValueError, 'not in the context'):
+          transform(inputs.fields)
+
+  def test_transform_that_calls_transforms_matches_on_dict(self):
+    transform = transforms.Sequential([
+        transforms.ApplyToKeys(_AddsOne(), keys=['a'], include_remaining=True),
+        transforms.Merge(
+            {'x': transforms.SelectKeys(['a']), 'y': transforms.Identity()},
+            always_add_prefix=True,
         ),
     ])
-    merged = transforms.Merge(
-        {'kept': transforms.SelectKeys(['b']), 'read': transform}
-    )
     inputs = _inputs(a=1.0, b=2.0)
-    with self.subTest('sequential'):
-      chex.assert_trees_all_equal(
-          dict(transform(inputs)), {'noise': _field(7.0)}
-      )
-    with self.subTest('merge'):
-      outputs = merged(inputs)
-      self.assertIs(outputs.context, inputs.context)
-      chex.assert_trees_all_equal(
-          dict(outputs), {'b': _field(2.0), 'noise': _field(7.0)}
-      )
-    with self.subTest('merge_from_source'):
-      outputs = transforms.Sequential(
-          [transforms.SelectKeys(['a']), transforms.MergeFromSource(reader)]
-      )(inputs)
-      chex.assert_trees_all_equal(
-          dict(outputs), {'a': _field(1.0), 'noise': _field(7.0)}
-      )
+    expected = {'x_a': _field(2.0), 'y_a': _field(2.0), 'y_b': _field(2.0)}
+    chex.assert_trees_all_equal(transform(inputs.fields), expected)
+    chex.assert_trees_all_equal(
+        transform.call_with_inputs(inputs).fields, expected
+    )
 
-  def test_output_shapes_of_inputs(self):
-    reader = feature_transforms.FunctionalRandomnessFeatures(['noise'])
-    shapes = reader.output_shapes(_inputs(a=1.0))
-    self.assertIsInstance(shapes, dict)
+  def test_callable_that_is_not_a_transform_is_called_with_fields(self):
+    add_one = lambda fields: {k: v + 1 for k, v in fields.items()}
+    # A function has the `__call__` of the `typing.Transform` protocol.
+    transform = transforms.Sequential([add_one, _noise_reader()])  # pyrefly: ignore[bad-argument-type]
+    outputs = transform.call_with_inputs(_inputs(a=1.0))
+    chex.assert_trees_all_equal(outputs.fields, {'noise': _field(7.0)})
+
+  def test_context_reaches_transform_of_observation_operator(self):
+    operator = observation_operators.TransformObservationOperator(
+        _noise_reader()
+    )
+    wrapped = observation_operators.ObservationOperatorWithRenaming(
+        operator, {'sample': 'noise'}
+    )
+    inputs = _inputs(a=1.0)
+    for name, op, key in [
+        ('transform', operator, 'noise'),
+        ('renaming', wrapped, 'sample'),
+    ]:
+      with self.subTest(name):
+        observed = op.observe_with_inputs(inputs, {key: _x()})
+        chex.assert_trees_all_equal(observed, {key: _field(7.0)})
+        with self.assertRaisesRegex(ValueError, 'not in the context'):
+          op.observe(inputs.fields, {key: _x()})
+    with self.subTest('features'):
+      features = feature_transforms.ObservationValueFeatures(
+          operator, {'noise': _x()}
+      )
+      outputs = features.call_with_inputs(inputs)
+      chex.assert_trees_all_equal(outputs.fields, {'noise': _field(7.0)})
+
+  def test_context_reaches_operator_of_extracting_diagnostic(self):
+    extract = diagnostics.ExtractFixedQueryObservations(
+        observation_operators.TransformObservationOperator(_noise_reader()),
+        {'noise': _x()},
+    )
+    inputs = _inputs(a=1.0)
+    extracted = extract({}, prognostics=inputs.fields, context=inputs.context)
+    chex.assert_trees_all_equal(extracted, {'noise': _field(7.0)})
+    with self.assertRaisesRegex(ValueError, 'not in the context'):
+      extract({}, prognostics=inputs.fields)
+
+  def test_output_shapes_with_inputs(self):
+    shapes = _noise_reader().output_shapes_with_inputs(_inputs(a=1.0))
     self.assertEqual(list(shapes), ['noise'])
     self.assertEqual(shapes['noise'].dims, ('x',))
     self.assertEqual(shapes['noise'].shape, (3,))
 
-  def test_transform_given_inputs_runs_under_jit(self):
+  def test_call_with_inputs_runs_under_jit(self):
     transform = transforms.Sequential([
         transforms.SelectKeys(['a']),
-        transforms.MergeFromSource(
-            feature_transforms.FunctionalRandomnessFeatures(['noise'])
-        ),
+        transforms.MergeFromSource(_noise_reader()),
     ])
 
     @nnx.jit
-    def run(transform, fields, context):
-      return transform(contexts.Inputs(fields, context)).fields
+    def run(transform, inputs):
+      return transform.call_with_inputs(inputs).fields
 
-    outputs = run(transform, {'a': _field(1.0)}, _context())
+    outputs = run(transform, _inputs(a=1.0))
     chex.assert_trees_all_equal(
         outputs, {'a': _field(1.0), 'noise': _field(7.0)}
     )

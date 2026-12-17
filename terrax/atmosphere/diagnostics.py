@@ -14,19 +14,34 @@
 
 """Module-based API for calculating diagnostics of Terrax models."""
 
-from collections.abc import Mapping
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 import coordax as cx
 from flax import nnx
 import jax.numpy as jnp
 import numpy as np
+from terrax.core import contexts
 from terrax.core import coordinates
 from terrax.core import orographies
 from terrax.core import spherical_harmonics
 from terrax.core import transforms
 from terrax.core import typing
 from terrax.core import units
+
+
+def _observe(
+    operator: typing.ObservationOperator,
+    prognostics: dict[str, cx.Field],
+    query: typing.Query,
+    kwargs: dict[str, Any],
+) -> dict[str, cx.Field]:
+  """Returns observations of `prognostics`, with the `context` in `kwargs`.
+
+  A model whose state is held by the caller passes `context=` to a diagnostic,
+  for an operator that reads it; see `functional_api`.
+  """
+  context = kwargs.get('context', contexts.Context())
+  return contexts.observe_with_context(operator, prognostics, context, query)
 
 
 class EnergyBalanceModule(Protocol):
@@ -91,7 +106,7 @@ class ExtractPrecipitationPlusEvaporation(nnx.Module):
       prognostics = args[self.prognostics_arg_key]
     else:
       prognostics = kwargs.get(self.prognostics_arg_key)
-    if not isinstance(prognostics, Mapping):
+    if not isinstance(prognostics, dict):
       raise ValueError(
           f'Prognostics must be a dictionary, got {type(prognostics)=} instead.'
       )
@@ -207,7 +222,7 @@ class ExtractPrecipitationAndEvaporation(nnx.Module):
       prognostics = args[self.prognostics_arg_key]
     else:
       prognostics = kwargs.get(self.prognostics_arg_key)
-    if not isinstance(prognostics, Mapping):
+    if not isinstance(prognostics, dict):
       raise ValueError(
           f'Prognostics must be a dictionary, got {type(prognostics)=} instead.'
       )
@@ -247,8 +262,8 @@ class ExtractPrecipitationAndEvaporation(nnx.Module):
     tendencies = result
     [p_plus_e] = self.extract_p_plus_e(tendencies, *args, **kwargs).values()
     prognostics = self._extract_prognostics(*args, **kwargs)
-    observation = self.observation_operator.observe(
-        prognostics, query=self.operator_query
+    observation = _observe(
+        self.observation_operator, prognostics, self.operator_query, kwargs
     )
     observation = observation[self.observe_key]
     precipitation_and_evaporation = {
@@ -280,8 +295,8 @@ class ExtractPrecipitationAndEvaporationWithConstraints(
     tendencies = result
     [p_plus_e] = self.extract_p_plus_e(tendencies, *args, **kwargs).values()
     prognostics = self._extract_prognostics(*args, **kwargs)
-    observation = self.observation_operator.observe(
-        prognostics, query=self.operator_query
+    observation = _observe(
+        self.observation_operator, prognostics, self.operator_query, kwargs
     )
     observation = observation[self.observe_key]
     if self.observe_key == self.precipitation_key:
@@ -510,7 +525,7 @@ class ExtractEnergyResiduals(nnx.Module):
       prognostics = args[self.prognostics_arg_key]
     else:
       prognostics = kwargs.get(self.prognostics_arg_key)
-    if not isinstance(prognostics, Mapping):
+    if not isinstance(prognostics, dict):
       raise ValueError(
           f'Prognostics must be a dictionary, got {type(prognostics)=} instead.'
       )
@@ -519,8 +534,8 @@ class ExtractEnergyResiduals(nnx.Module):
         tendencies, prognostics
     )
 
-    net_energy_terms = self.observation_operator.observe(
-        prognostics, query=self.energy_fluxes_query
+    net_energy_terms = _observe(
+        self.observation_operator, prognostics, self.energy_fluxes_query, kwargs
     )
 
     # Assuming observation_operator returns RT and FS fluxes in J/m^2
@@ -694,7 +709,7 @@ class ExtractColumnEnergyBudget(nnx.Module):
     else:
       prognostics = kwargs[self.prognostics_arg_key]
 
-    if not isinstance(prognostics, Mapping):
+    if not isinstance(prognostics, dict):
       raise ValueError(
           f'Prognostics must be a dictionary, got {type(prognostics)=} instead.'
       )
@@ -708,8 +723,11 @@ class ExtractColumnEnergyBudget(nnx.Module):
             'energy_fluxes_query must be provided if observation_operator is'
             ' provided.'
         )
-      net_energy_terms = self.observation_operator.observe(
-          prognostics, query=self.energy_fluxes_query
+      net_energy_terms = _observe(
+          self.observation_operator,
+          prognostics,
+          self.energy_fluxes_query,
+          kwargs,
       )
 
       # Assuming observation_operator returns RT and FS fluxes in J/m^2

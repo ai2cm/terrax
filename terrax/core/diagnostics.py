@@ -24,6 +24,7 @@ import jax
 import jax.numpy as jnp
 import jax_datetime as jdt
 import numpy as np
+from terrax.core import contexts
 from terrax.core import coordinates
 from terrax.core import typing
 
@@ -567,7 +568,9 @@ class IntervalDiagnostic(
   """
 
   dt_mod_freq: typing.Diagnostic = nnx.data(init=False)
-  since_last_update: dict[str, typing.Diagnostic] = nnx.data(init=False)
+  since_last_update: dict[str, typing.Diagnostic] = nnx.data(
+      init=False
+  )
   latest_update: dict[str, typing.Diagnostic] = nnx.data(init=False)
   per_period: dict[str, typing.Diagnostic] = nnx.data(init=False)
 
@@ -918,7 +921,11 @@ class ExtractFixedQueryObservations(nnx.Module):
   def __call__(self, result, *args, **kwargs) -> dict[str, cx.Field]:
     del result  # unused.
     prognostics = self._extract_prognostics(*args, **kwargs)
-    extracted = self.observation_operator.observe(prognostics, query=self.query)
+    # A model whose state is held by the caller passes `context=`.
+    context = kwargs.get('context', contexts.Context())
+    extracted = contexts.observe_with_context(
+        self.observation_operator, prognostics, context, self.query
+    )
     if self.transform is not None:
-      extracted = self.transform(extracted)
+      extracted = contexts.call_with_context(self.transform, extracted, context)
     return extracted

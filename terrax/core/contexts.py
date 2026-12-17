@@ -12,31 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Inputs of a component that carry the state it reads besides its fields.
+"""Inputs of a component with the state it reads besides its fields.
 
 A model whose state is held by the caller (`functional_api.FunctionalModel`)
-calls its components with `Inputs`: the fields a component would be given as a
-dict, and a `Context` of the values that a component of a stateful model reads
-from state held in modules: dynamic inputs at the time of the state, samples of
-random processes and values of diagnostics.
+calls its components with `Inputs`: the dict of fields a component would be
+given, and a `Context` of the values that a component of a stateful model
+reads from state held in modules: dynamic inputs at the time of the state,
+samples of random processes and values of diagnostics.
 
-`Inputs` is a read-only mapping of its fields, so a transform reads it as it
-reads a dict. The context is a required argument of its constructor: a
-transform given `Inputs` returns `Inputs`, most simply
-`inputs.with_fields(...)`, so the context reaches every transform called after
-it unless a transform builds `Inputs` with another context on purpose.
-`transforms.TransformABC` raises if a transform is given `Inputs` and returns
-anything else. A transform given a dict returns a dict, as before.
-
-`Inputs` is not a pytree: a function that maps over the leaves of a dict of
-fields would otherwise also map over the context. Pass it `inputs.fields`.
+Transforms take `Inputs` in `transforms.TransformABC.call_with_inputs`. By
+default it calls the transform with the fields and returns the result with the
+same context, so most transforms need no change to be called this way. The
+transforms that read the context, and those that call other transforms and so
+pass the context on, implement `call_with_inputs` themselves.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
 import dataclasses
-from typing import TypeVar
+from typing import Any, Callable
 
 import coordax as cx
 import jax
@@ -61,97 +55,54 @@ class Context:
   diagnostics: dict[str, cx.Field] = dataclasses.field(default_factory=dict)
 
 
-class Inputs(Mapping[str, cx.Field]):
-  """Fields given to a component, with the context of the model calling it."""
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class Inputs:
+  """Fields given to a component, with the context of the model calling it.
 
-  def __init__(self, fields: Mapping[str, cx.Field], context: Context):
-    """Initializes the inputs.
-
-    Args:
-      fields: Fields by name. If they are `Inputs`, only their fields are used.
-      context: Values of the state of the model that components read.
-    """
-    self._fields = dict(fields)
-    self._context = context
-
-  @property
-  def fields(self) -> dict[str, cx.Field]:
-    """A copy of the fields, as a dict."""
-    return dict(self._fields)
-
-  @property
-  def context(self) -> Context:
-    return self._context
-
-  def with_fields(self, fields: Mapping[str, cx.Field]) -> Inputs:
-    """Returns inputs of `fields` with the context of these inputs."""
-    return Inputs(fields, self._context)
-
-  def __getitem__(self, key: str) -> cx.Field:
-    return self._fields[key]
-
-  def __iter__(self) -> Iterator[str]:
-    return iter(self._fields)
-
-  def __len__(self) -> int:
-    return len(self._fields)
-
-  def __or__(self, other: Mapping[str, cx.Field]) -> Inputs:
-    return self.with_fields(self._fields | dict(other))
-
-  def __ror__(self, other: Mapping[str, cx.Field]) -> Inputs:
-    return self.with_fields(dict(other) | self._fields)
-
-  def __repr__(self) -> str:
-    return f'Inputs(fields={self._fields!r}, context={self._context!r})'
-
-
-_T = TypeVar('_T')
-
-
-def like(inputs: object, outputs: _T) -> _T | Inputs:
-  """Returns `outputs` of a transform as the kind of inputs it was given.
-
-  Args:
-    inputs: What the transform was called with.
-    outputs: Fields the transform computed.
-
-  Returns:
-    `outputs` if `inputs` is not `Inputs` or `outputs` already is, otherwise
-    `Inputs` of `outputs` with the context of `inputs`.
+  Attributes:
+    fields: Fields by name.
+    context: Values of the state of the model that components read.
   """
-  # A transform takes a dict from a stateful model and `Inputs` from a
-  # functional one; this is the one place the two are told apart.
-  if isinstance(inputs, Inputs) and not isinstance(outputs, Inputs):
-    return inputs.with_fields(outputs)  # pyrefly: ignore[bad-argument-type]
-  return outputs
+
+  fields: dict[str, cx.Field]
+  context: Context
+
+  def replace_fields(self, fields: dict[str, cx.Field]) -> Inputs:
+    """Returns inputs of `fields` alone, with the context of these inputs."""
+    return Inputs(fields, self.context)
 
 
-def fields_of(inputs: Mapping[str, cx.Field]) -> dict[str, cx.Field]:
-  """Returns the fields of `inputs` as a dict, which is `inputs` if a dict."""
-  if isinstance(inputs, Inputs):
-    return inputs.fields
-  return inputs  # pyrefly: ignore[bad-return]
+def call_with_context(
+    transform: Callable[[dict[str, cx.Field]], dict[str, cx.Field]],
+    fields: dict[str, cx.Field],
+    context: Context,
+) -> dict[str, cx.Field]:
+  """Returns `transform` of `fields`, called with `context` if it takes one.
+
+  A `transforms.TransformABC` takes one, through its `call_with_inputs`. The
+  `typing.Transform` protocol asks only for `__call__`, so that a transform
+  that is not a `TransformABC` is called with the fields alone.
+  """
+  call_with_inputs = getattr(transform, 'call_with_inputs', None)
+  if call_with_inputs is None:
+    return transform(fields)
+  return call_with_inputs(Inputs(fields, context)).fields
 
 
-def check_outputs(transform: object, inputs: object, outputs: object) -> None:
-  """Raises if a transform given `Inputs` returned something else."""
-  if isinstance(inputs, Inputs) and not isinstance(outputs, Inputs):
-    raise TypeError(
-        f'{type(transform).__name__} was called with `Inputs` and returned'
-        f' {type(outputs).__name__}, which has no context. Return'
-        ' `contexts.like(inputs, outputs)` to keep the context of the inputs,'
-        ' or build `contexts.Inputs` with the context to pass on.'
-    )
+def observe_with_context(
+    operator: Any,
+    fields: dict[str, cx.Field],
+    context: Context,
+    query: dict[str, Any],
+) -> dict[str, cx.Field]:
+  """Returns observations of `fields`, made with `context` if it is taken.
 
-
-def context_of(inputs: object, reader: object) -> Context:
-  """Returns the context of `inputs`, raising if they have none."""
-  if not isinstance(inputs, Inputs):
-    raise TypeError(
-        f'{type(reader).__name__} reads the context of `contexts.Inputs`, and'
-        f' was called with {type(inputs).__name__}. It is called by a'
-        ' `FunctionalModel`; a caller between the model and this transform'
-        ' passed on a dict.'
-    )
-  return inputs.context
+  An `observation_operators.ObservationOperatorABC` takes one, through its
+  `observe_with_inputs`. The `typing.ObservationOperator` protocol asks only
+  for `observe`, so that any other operator observes the fields alone.
+  """
+  observe_with_inputs = getattr(operator, 'observe_with_inputs', None)
+  if observe_with_inputs is None:
+    return operator.observe(fields, query)
+  return observe_with_inputs(Inputs(fields, context), query)

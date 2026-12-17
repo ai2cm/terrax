@@ -70,6 +70,15 @@ class StandardVariablesObservationOperator(
       inputs: dict[str, cx.Field],
       query: typing.Query,
   ) -> dict[str, cx.Field]:
+    return self.observe_with_inputs(
+        contexts.Inputs(inputs, contexts.Context()), query
+    )
+
+  def observe_with_inputs(
+      self,
+      inputs: contexts.Inputs,
+      query: typing.Query,
+  ) -> dict[str, cx.Field]:
     """Observes fields in `query` on pressure/lon/lat coords from YLM `inputs`.
 
     Args:
@@ -79,9 +88,8 @@ class StandardVariablesObservationOperator(
     Returns:
       Predicted fields matching the `query`.
     """
-    source = inputs
-    # avoid mutating inputs.
-    inputs = copy.copy(contexts.fields_of(inputs))
+    context = inputs.context
+    inputs = copy.copy(inputs.fields)  # avoid mutating inputs.
     time = inputs.pop('time')
     interpolated = state_conversion.primitive_equations_to_uvtz(
         inputs=inputs,
@@ -97,10 +105,8 @@ class StandardVariablesObservationOperator(
     )
     if self.observation_correction is not None:
       inputs = self.mesh.with_sharding_constraint(inputs, 'vertical')
-      correction = contexts.fields_of(
-          self.observation_correction(
-              contexts.like(source, inputs | {'time': time})
-          )
+      correction = contexts.call_with_context(
+          self.observation_correction, inputs | {'time': time}, context
       )
       correction = pytree_utils.replace_with_matching_or_default(
           interpolated, correction

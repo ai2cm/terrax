@@ -20,6 +20,7 @@ from typing import Sequence, TypeAlias
 
 import coordax as cx
 from flax import nnx
+from terrax.core import contexts
 from terrax.core import typing
 
 ObservationOperator: TypeAlias = typing.ObservationOperator
@@ -36,6 +37,26 @@ class ObservationOperatorABC(nnx.Module, abc.ABC):
   ) -> dict[str, cx.Field]:
     """Returns observations for `query`."""
     ...
+
+  def observe_with_inputs(
+      self,
+      inputs: contexts.Inputs,
+      query: typing.Query,
+  ) -> dict[str, cx.Field]:
+    """Returns observations for `query` of `inputs` that have a context.
+
+    A model whose state is held by the caller observes with this method, see
+    `functional_api`. An operator that calls transforms or other operators
+    overrides it to pass the context on to them.
+
+    Args:
+      inputs: Fields to observe and the context of the model.
+      query: Query of the observations.
+
+    Returns:
+      The observations.
+    """
+    return self.observe(inputs.fields, query)
 
   def __init_subclass__(cls, **kwargs):
     super().__init_subclass__(pytree=False, **kwargs)
@@ -133,6 +154,17 @@ class TransformObservationOperator(ObservationOperatorABC):
       inputs: dict[str, cx.Field],
       query: typing.Query,
   ) -> dict[str, cx.Field]:
+    return self.observe_with_inputs(
+        contexts.Inputs(inputs, contexts.Context()), query
+    )
+
+  def observe_with_inputs(
+      self,
+      inputs: contexts.Inputs,
+      query: typing.Query,
+  ) -> dict[str, cx.Field]:
+    context = inputs.context
+    inputs = inputs.fields
     unwrapped_query = {}
     auxiliary_keys = set()
     for k, v in query.items():
@@ -149,7 +181,9 @@ class TransformObservationOperator(ObservationOperatorABC):
         raise ValueError(
             f'Missing fields: {missing}, and {self.fallback_transform=}'
         )
-      fallback_outputs = self.fallback_transform(inputs | q_fields)
+      fallback_outputs = contexts.call_with_context(
+          self.fallback_transform, inputs | q_fields, context
+      )
       missing_in_fallback = [k for k in missing if k not in fallback_outputs]
       if missing_in_fallback:
         raise ValueError(
@@ -166,7 +200,9 @@ class TransformObservationOperator(ObservationOperatorABC):
         fallback_fields[k] = field
 
     all_fields = q_fields | fallback_fields
-    observations = self.transform(inputs | all_fields)
+    observations = contexts.call_with_context(
+        self.transform, inputs | all_fields, context
+    )
 
     # Build effective query for DataObservationOperator.
     #    - Fallback fields for keys present in query: replace the coordinate
@@ -182,9 +218,7 @@ class TransformObservationOperator(ObservationOperatorABC):
       else:
         effective_query[k] = typing.Auxiliary(field)
 
-    return DataObservationOperator(dict(observations)).observe(
-        {}, effective_query
-    )
+    return DataObservationOperator(observations).observe({}, effective_query)
 
 
 @dataclasses.dataclass
@@ -204,9 +238,21 @@ class ObservationOperatorWithRenaming(ObservationOperatorABC):
       inputs: dict[str, cx.Field],
       query: typing.Query,
   ) -> dict[str, cx.Field]:
-    """Returns observations for `query` matched against `self.fields`."""
+    return self.observe_with_inputs(
+        contexts.Inputs(inputs, contexts.Context()), query
+    )
+
+  def observe_with_inputs(
+      self,
+      inputs: contexts.Inputs,
+      query: typing.Query,
+  ) -> dict[str, cx.Field]:
+    context = inputs.context
+    inputs = inputs.fields
     renamed_query = {self.renaming_dict.get(k, k): v for k, v in query.items()}
-    observation = self.operator.observe(inputs, renamed_query)
+    observation = contexts.observe_with_context(
+        self.operator, inputs, context, renamed_query
+    )
     inverse_renaming_dict = {v: k for k, v in self.renaming_dict.items()}
     return {inverse_renaming_dict.get(k, k): v for k, v in observation.items()}
 
@@ -226,6 +272,17 @@ class MultiObservationOperator(ObservationOperatorABC):
       inputs: dict[str, cx.Field],
       query: typing.Query,
   ) -> dict[str, cx.Field]:
+    return self.observe_with_inputs(
+        contexts.Inputs(inputs, contexts.Context()), query
+    )
+
+  def observe_with_inputs(
+      self,
+      inputs: contexts.Inputs,
+      query: typing.Query,
+  ) -> dict[str, cx.Field]:
+    context = inputs.context
+    inputs = inputs.fields
     outputs = {}
     supported_keys = set(sum(self.keys_to_operator.keys(), start=()))
     query_keys = set(query.keys())
@@ -239,7 +296,9 @@ class MultiObservationOperator(ObservationOperatorABC):
       for key in key_tuple:
         if key in query:
           sub_query[key] = query[key]
-      outputs |= obs_op.observe(inputs, sub_query)
+      outputs |= contexts.observe_with_context(
+          obs_op, inputs, context, sub_query
+      )
     return outputs
 
 
@@ -258,6 +317,17 @@ class DispatchByCoordinateObservationOperator(ObservationOperatorABC):
       inputs: dict[str, cx.Field],
       query: typing.Query,
   ) -> dict[str, cx.Field]:
+    return self.observe_with_inputs(
+        contexts.Inputs(inputs, contexts.Context()), query
+    )
+
+  def observe_with_inputs(
+      self,
+      inputs: contexts.Inputs,
+      query: typing.Query,
+  ) -> dict[str, cx.Field]:
+    context = inputs.context
+    inputs = inputs.fields
     outputs = {}
     # Group query entries by matching coordinate in coord_to_operator.
     coord_to_sub_query = {coord: {} for coord in self.coord_to_operator}
@@ -298,7 +368,9 @@ class DispatchByCoordinateObservationOperator(ObservationOperatorABC):
     for coord, obs_op in self.coord_to_operator.items():
       sub_query = coord_to_sub_query[coord]
       if sub_query:
-        outputs |= obs_op.observe(inputs, sub_query)
+        outputs |= contexts.observe_with_context(
+            obs_op, inputs, context, sub_query
+        )
 
     return outputs
 

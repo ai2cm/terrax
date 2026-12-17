@@ -234,12 +234,6 @@ class Lorenz96Test(parameterized.TestCase):
       x = wrapped_observed['slow']['x'].data
       self.assertFalse(np.allclose(x[0], x[1]))
 
-  def test_named_noise_parameterization_rejects_inputs_without_context(self):
-    parameterization = lorenz96.NamedNoiseLinearParameterization('noise')
-    x = cx.field(np.zeros(self.k.shape), self.k)
-    with self.assertRaisesRegex(TypeError, 'reads the context'):
-      parameterization({'x': x, 'noise': x}, 0.1)
-
   def test_functional_model_steps_in_scan_without_variables(self):
     k, t0 = self.k, self.t0
     stateful, wrapped = self._stateful_and_wrapped_stochastic_models()

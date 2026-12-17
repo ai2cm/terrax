@@ -42,8 +42,6 @@ class ToModalWithDivCurl(transforms.PytreeTransformABC):
   v_key: str = 'v_component_of_wind'
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
-    source = inputs
-    inputs = contexts.fields_of(inputs)
     grid = self.ylm_map.lon_lat_grid
     mesh = self.ylm_map.mesh
     if self.u_key not in inputs or self.v_key not in inputs:
@@ -67,7 +65,7 @@ class ToModalWithDivCurl(transforms.PytreeTransformABC):
     modal_outputs['vorticity'] = mesh.with_sharding_constraint(
         self.ylm_map.curl_cos_lat(u, v), 'vertical'
     )
-    return contexts.like(source, modal_outputs)
+    return modal_outputs
 
 
 @nnx.dataclass
@@ -85,9 +83,7 @@ class PressureFeatures(transforms.PytreeTransformABC):
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     if isinstance(self.levels, coordinates.PressureLevels):
-      return contexts.like(
-          inputs, {self.feature_name: self.levels.fields['pressure']}
-      )
+      return {self.feature_name: self.levels.fields['pressure']}
     log_surface_p = self.ylm_map.to_nodal(inputs['log_surface_pressure'])
     surface_p = cx.cmap(jnp.exp)(log_surface_p)
     if isinstance(self.levels, coordinates.SigmaLevels):
@@ -97,7 +93,7 @@ class PressureFeatures(transforms.PytreeTransformABC):
       pressure = self.levels.pressure_centers(surface_p, self.sim_units)
     else:
       raise ValueError(f'Unsupported level type: {type(self.levels)}')
-    return contexts.like(inputs, {self.feature_name: pressure})
+    return {self.feature_name: pressure}
 
 
 class VelocityAndPrognosticsWithModalGradients(transforms.PytreeTransformABC):
@@ -204,8 +200,8 @@ class VelocityAndPrognosticsWithModalGradients(transforms.PytreeTransformABC):
       inputs = transforms.FilterByCoord(
           types=coordinates.SphericalHarmonicGrid
       )(inputs)
-    nodal_features = self._extract_features(contexts.fields_of(inputs))
-    return contexts.like(inputs, nodal_features)
+    nodal_features = self._extract_features(inputs)
+    return nodal_features
 
 
 @nnx.dataclass
@@ -281,9 +277,7 @@ class PrognosticsWithVelocityAndGrads(transforms.PytreeTransformABC):
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     inputs = self.pre_process(inputs)
-    return contexts.like(
-        inputs, self._extract_features(contexts.fields_of(inputs))
-    )
+    return self._extract_features(inputs)
 
 
 def _check_var_to_constrain(
@@ -358,18 +352,17 @@ class ConstrainWaterBudget(transforms.TransformABC):
     if self.p_plus_e_key not in diag_values:
       raise ValueError(f'{self.p_plus_e_key} not in {diag_values.keys()=}')
     p_plus_e = diag_values[self.p_plus_e_key]
-    outputs = _constrain_water_budget(
-        contexts.fields_of(inputs),
+    return _constrain_water_budget(
+        inputs,
         p_plus_e,
         var_to_constrain=self.var_to_constrain,
         precipitation_key=self.precipitation_key,
         evaporation_key=self.evaporation_key,
     )
-    return contexts.like(inputs, outputs)
 
 
 @nnx.dataclass
-class FunctionalConstrainWaterBudget(transforms.TransformABC):
+class FunctionalConstrainWaterBudget(transforms.ContextReaderABC):
   """Constrains precipitation or evaporation based on precipitation+evaporation.
 
   Applies the constraint of `ConstrainWaterBudget`, reading precipitation +
@@ -394,16 +387,16 @@ class FunctionalConstrainWaterBudget(transforms.TransformABC):
         self.var_to_constrain, self.precipitation_key, self.evaporation_key
     )
 
-  def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
+  def call_with_inputs(self, inputs: contexts.Inputs) -> contexts.Inputs:
     """Applies constraint."""
-    diag_values = contexts.context_of(inputs, self).diagnostics
+    diag_values = inputs.context.diagnostics
     if self.p_plus_e_key not in diag_values:
       raise ValueError(f'{self.p_plus_e_key} not in {diag_values.keys()=}')
-    outputs = _constrain_water_budget(
-        contexts.fields_of(inputs),
+    constrained = _constrain_water_budget(
+        inputs.fields,
         diag_values[self.p_plus_e_key],
         var_to_constrain=self.var_to_constrain,
         precipitation_key=self.precipitation_key,
         evaporation_key=self.evaporation_key,
     )
-    return contexts.like(inputs, outputs)
+    return inputs.replace_fields(constrained)

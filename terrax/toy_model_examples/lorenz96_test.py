@@ -27,6 +27,7 @@ import jax.numpy as jnp
 import jax_datetime as jdt
 import numpy as np
 from terrax.core import coordinates
+from terrax.core import functional_api
 from terrax.core import random_processes
 from terrax.core import transforms
 from terrax.core import typing
@@ -175,6 +176,88 @@ class Lorenz96Test(parameterized.TestCase):
     reference_process.advance()
     np.testing.assert_allclose(
         noise_after, reference_process.state_values(k).data, rtol=1e-6
+    )
+
+  def _stateful_and_wrapped_stochastic_models(self):
+    """Returns `Lorenz96` and a wrapped `FunctionalLorenz96` equivalent to it."""
+    noise_kwargs = dict(coord=self.k, correlation_steps=2.0)
+    stateful = lorenz96.Lorenz96(
+        k_axis=self.k,
+        parameterizations=[
+            lorenz96.StochasticLinearParameterization(
+                lorenz96.CorrelatedNoise(**noise_kwargs, rngs=nnx.Rngs(0))
+            )
+        ],
+    )
+    functional = lorenz96.FunctionalLorenz96(
+        k_axis=self.k,
+        parameterizations=[lorenz96.NamedNoiseLinearParameterization('noise')],
+        randomness={
+            'noise': lorenz96.FunctionalCorrelatedNoise(**noise_kwargs)
+        },
+    )
+    return stateful, functional_api.StatefulModel(functional)
+
+  def test_wrapped_functional_model_matches_stateful_model(self):
+    k, t0 = self.k, self.t0
+    stateful, wrapped = self._stateful_and_wrapped_stochastic_models()
+    queries = {'slow': {'x': k, 'time': cx.Scalar()}}
+    for model in [stateful, wrapped]:
+      model.initialize_random_processes(cx.field(jax.random.key(0)))
+      model.assimilate(_make_x_l96_inputs(k, t0))
+    for step in range(3):
+      with self.subTest(step=step):
+        # Both models run the same operations on the same values.
+        chex.assert_trees_all_equal(
+            wrapped.observe(queries), stateful.observe(queries)
+        )
+      stateful.advance()
+      wrapped.advance()
+
+  def test_wrapped_functional_model_matches_stateful_model_in_ensemble(self):
+    k, t0 = self.k, self.t0
+    ensemble = cx.SizedAxis('ensemble', 3)
+    rng = cx.field(jax.random.split(jax.random.key(0), 3), ensemble)
+    queries = {'slow': {'x': k, 'time': cx.Scalar()}}
+    observed = []
+    for model in self._stateful_and_wrapped_stochastic_models():
+      model = model.to_vectorized({typing.SimulationVariable: ensemble})
+      model.initialize_random_processes(rng)
+      model.assimilate(_make_x_l96_inputs(k, t0))
+      model.advance()
+      model.advance()
+      observed.append(model.observe(queries))
+    stateful_observed, wrapped_observed = observed
+    # vmap of the same operations; allow for float32 reordering under vmap.
+    chex.assert_trees_all_close(wrapped_observed, stateful_observed, rtol=1e-5)
+    with self.subTest('members_differ'):
+      x = wrapped_observed['slow']['x'].data
+      self.assertFalse(np.allclose(x[0], x[1]))
+
+  def test_functional_model_steps_in_scan_without_variables(self):
+    k, t0 = self.k, self.t0
+    stateful, wrapped = self._stateful_and_wrapped_stochastic_models()
+    model = wrapped.model
+    self.assertEmpty(nnx.state(model, typing.SimulationVariable))
+    rng = cx.field(jax.random.key(0))
+    steps = 3
+
+    @jax.jit
+    def run(rng, inputs):
+      state = model.assimilate(model.initial_state(rng), inputs, {})
+      step = lambda state, _: (model.advance(state, {}), None)
+      state, _ = jax.lax.scan(step, state, length=steps)
+      return state
+
+    state = run(rng, _make_x_l96_inputs(k, t0))
+    stateful.initialize_random_processes(rng)
+    stateful.assimilate(_make_x_l96_inputs(k, t0))
+    for _ in range(steps):
+      stateful.advance()
+    queries = {'slow': {'x': k, 'time': cx.Scalar()}}
+    # The same operations, compiled as a scan; allow for float32 reordering.
+    chex.assert_trees_all_close(
+        model.observe(state, queries, {}), stateful.observe(queries), rtol=1e-5
     )
 
   def test_stencil_features(self):

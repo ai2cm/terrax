@@ -15,6 +15,7 @@
 """Implementation of the Lorenz96 model components."""
 
 from collections.abc import Sequence
+import dataclasses
 import functools
 from typing import Callable, Literal, Protocol
 
@@ -26,6 +27,7 @@ import jax_datetime as jdt
 import numpy as np
 from terrax.core import api
 from terrax.core import data_specs
+from terrax.core import functional_api
 from terrax.core import module_utils
 from terrax.core import observation_operators
 from terrax.core import random_processes
@@ -284,8 +286,29 @@ NoiseParameter = Literal[
 _SOFTPLUS_INVERSE_1 = 0.5413248546129181
 
 
-class CorrelatedNoise(random_processes.RandomProcessModule):
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class CorrelatedNoiseState:
+  """State of a `FunctionalCorrelatedNoise`, held by the caller.
+
+  Attributes:
+    state_rng: The key that the draws of `advanced_state` derive from.
+    rng_step: The number of times the state has been advanced.
+    core: The latent field `z`.
+  """
+
+  state_rng: cx.Field
+  rng_step: cx.Field
+  core: cx.Field
+
+
+class FunctionalCorrelatedNoise(nnx.Module):
   """Gaussian noise with optional correlations in time and along a ring.
+
+  Holds the parameters of the noise and no state variables: `initial_state`
+  and `advanced_state` return a state and `values_of_state` evaluates one.
+  `CorrelatedNoise` holds the same state in its variables.
+
 
   The process keeps a latent field `z` on `coord`, white along `dim`, that
   follows an AR(1) recursion with one-step correlation
@@ -328,8 +351,6 @@ class CorrelatedNoise(random_processes.RandomProcessModule):
       wavelength: float | None = None,
       drift: float = 0.0,
       learnable: Sequence[NoiseParameter] = (),
-      rngs: nnx.Rngs,
-      tag: str | None = None,
   ):
     """Constructs the process.
 
@@ -345,8 +366,6 @@ class CorrelatedNoise(random_processes.RandomProcessModule):
         step. Requires `correlation_steps > 0`.
       learnable: Names of the arguments above that are trained. Parameters that
         are switched off (`0` or `None`) cannot be trained, except for `drift`.
-      rngs: Random number generators for the initial state of the process.
-      tag: Optional tag attached to the `Randomness` variables of this process.
     """
     learnable = tuple(learnable)
     if dim not in coord.dims:
@@ -375,7 +394,7 @@ class CorrelatedNoise(random_processes.RandomProcessModule):
         raise ValueError(f'{name!r} is switched off and cannot be learnable.')
     distribution = random_processes.NormalDistribution()
     sampler = random_processes.DistributionSampler(distribution, coord)
-    super().__init__(samplers={'normal': sampler}, tag=tag)
+    self.samplers = nnx.Dict({'normal': sampler})
     self.coord = coord
     self.dim = dim
     self._correlation_steps = correlation_steps
@@ -386,10 +405,6 @@ class CorrelatedNoise(random_processes.RandomProcessModule):
         name: nnx.Param(jnp.zeros(())) for name in learnable
     }
     self.raw_parameters = nnx.Dict(raw_parameters)
-    k, rng = cx.cmap(lambda k: tuple(jax.random.split(k, 2)))(rngs.params())
-    self.state_rng = self._wrap_as_randomness(rng)
-    self.rng_step = self._wrap_as_randomness(cx.field(jnp.uint32(0)))
-    self.core = self._wrap_as_randomness(self.sampler.draw(k))
 
   @property
   def sampler(self) -> random_processes.Sampler:
@@ -444,20 +459,20 @@ class CorrelatedNoise(random_processes.RandomProcessModule):
       weights = weights * jnp.cos(2 * jnp.pi * distance / wavelength)
     return weights / jnp.sqrt(jnp.sum(weights**2))
 
-  def unconditional_sample(self, rng: cx.Field) -> None:
+  def initial_state(self, rng: cx.Field) -> CorrelatedNoiseState:
+    """Returns the state of an unconditional sample drawn with `rng`."""
     k, rng = cx.cmap(lambda k: tuple(jax.random.split(k)))(rng)
-    self.state_rng.set_value(rng)
-    self.rng_step.set_value(
-        cx.field(jnp.zeros(k.shape, jnp.uint32), k.coordinate)
+    return CorrelatedNoiseState(
+        state_rng=rng,
+        rng_step=cx.field(jnp.zeros(k.shape, jnp.uint32), k.coordinate),
+        core=self.sampler.draw(k),
     )
-    self.core.set_value(self.sampler.draw(k))
 
-  def advance(self) -> None:
-    key = cx.cmap(jax.random.fold_in)(
-        self.state_rng.get_value(), self.rng_step.get_value()
-    )
+  def advanced_state(self, state: CorrelatedNoiseState) -> CorrelatedNoiseState:
+    """Returns `state` advanced by one step."""
+    key = cx.cmap(jax.random.fold_in)(state.state_rng, state.rng_step)
     innovation = self.sampler.draw(key)
-    core = self.core.get_value()
+    core = state.core
     phi = self.phi
     if self._drift != 0 or 'drift' in self.raw_parameters:
       step_fn = functools.partial(_drifting_ar1_step, phi=phi, drift=self.drift)
@@ -465,18 +480,100 @@ class CorrelatedNoise(random_processes.RandomProcessModule):
       z = cx.cpmap(step_fn)(core.untag(axis), innovation.untag(axis)).tag(axis)
     else:
       z = core * phi + innovation * jnp.sqrt(1 - phi**2)  # layout of `core`.
-    self.core.set_value(z)
-    self.rng_step.set_value(self.rng_step.get_value() + 1)
+    return CorrelatedNoiseState(
+        state_rng=state.state_rng, rng_step=state.rng_step + 1, core=z
+    )
 
-  def state_values(self, coord: cx.Coordinate | None = None) -> cx.Field:
+  def values_of_state(
+      self, state: CorrelatedNoiseState, coord: cx.Coordinate | None = None
+  ) -> cx.Field:
+    """Returns the values of `state` on `coord`, the coordinate of the noise."""
     if coord is not None and coord != self.coord:
       raise ValueError(
           f'CorrelatedNoise is defined on {self.coord}, but got {coord=}.'
       )
-    values = self.core.get_value()
+    values = state.core
     if self._correlation_length > 0:
       values = _periodic_convolve(values, self.dim, self.kernel())
     return values
+
+
+class CorrelatedNoise(
+    FunctionalCorrelatedNoise, random_processes.RandomProcessModule
+):
+  """Gaussian noise with optional correlations in time and along a ring.
+
+  Holds the state of a `FunctionalCorrelatedNoise` in its variables:
+  `unconditional_sample`, `advance` and `state_values` call `initial_state`,
+  `advanced_state` and `values_of_state` with it.
+  """
+
+  def __init__(
+      self,
+      coord: cx.Coordinate,
+      correlation_steps: float = 0.0,
+      correlation_length: float = 0.0,
+      dim: str = 'k',
+      *,
+      wavelength: float | None = None,
+      drift: float = 0.0,
+      learnable: Sequence[NoiseParameter] = (),
+      rngs: nnx.Rngs,
+      tag: str | None = None,
+  ):
+    """Constructs the process.
+
+    Args:
+      coord: See `FunctionalCorrelatedNoise`.
+      correlation_steps: See `FunctionalCorrelatedNoise`.
+      correlation_length: See `FunctionalCorrelatedNoise`.
+      dim: See `FunctionalCorrelatedNoise`.
+      wavelength: See `FunctionalCorrelatedNoise`.
+      drift: See `FunctionalCorrelatedNoise`.
+      learnable: See `FunctionalCorrelatedNoise`.
+      rngs: Random number generators for the initial state of the process.
+      tag: Optional tag attached to the `Randomness` variables of this process.
+    """
+    FunctionalCorrelatedNoise.__init__(
+        self,
+        coord=coord,
+        correlation_steps=correlation_steps,
+        correlation_length=correlation_length,
+        dim=dim,
+        wavelength=wavelength,
+        drift=drift,
+        learnable=learnable,
+    )
+    random_processes.RandomProcessModule.__init__(
+        self, samplers={'normal': self.sampler}, tag=tag
+    )
+    k, rng = cx.cmap(lambda k: tuple(jax.random.split(k, 2)))(rngs.params())
+    self.state_rng = self._wrap_as_randomness(rng)
+    self.rng_step = self._wrap_as_randomness(cx.field(jnp.uint32(0)))
+    self.core = self._wrap_as_randomness(self.sampler.draw(k))
+
+  def _state(self) -> CorrelatedNoiseState:
+    """Returns the state held in the variables of this module."""
+    return CorrelatedNoiseState(
+        state_rng=self.state_rng.get_value(),
+        rng_step=self.rng_step.get_value(),
+        core=self.core.get_value(),
+    )
+
+  def _set_state(self, state: CorrelatedNoiseState) -> None:
+    """Writes `state` to the variables of this module."""
+    self.state_rng.set_value(state.state_rng)
+    self.rng_step.set_value(state.rng_step)
+    self.core.set_value(state.core)
+
+  def unconditional_sample(self, rng: cx.Field) -> None:
+    self._set_state(self.initial_state(rng))
+
+  def advance(self) -> None:
+    self._set_state(self.advanced_state(self._state()))
+
+  def state_values(self, coord: cx.Coordinate | None = None) -> cx.Field:
+    return self.values_of_state(self._state(), coord)
 
 
 @nnx.dataclass
@@ -527,8 +624,7 @@ class Lorenz96Base(api.Model):
 
   @property
   def timestep(self) -> np.timedelta64:
-    # Lorenz96 non dimensional time roughly corresponds to 120h.
-    return np.timedelta64(int(self.dt * 120 * 3600), 's')
+    return _nondim_timestep(self.dt)
 
   @property
   def inputs_spec(self):
@@ -603,6 +699,42 @@ class Lorenz96WithTwoScales(Lorenz96Base):
     advance_random_processes(self)
 
 
+def _stochastic_linear_update(x, randomness, b0, b1, noise_amplitude, dt):
+  """Returns `-(b0 + b1 * x) * dt + noise_amplitude * randomness * sqrt(dt)`."""
+  k = x.axes['k']
+  poly_fn = cx.cpmap(lambda x_k: -(b0 + b1 * x_k))
+  deterministic_term = poly_fn(x.untag(k)).tag(k)
+  stochastic_term = noise_amplitude * randomness
+  return deterministic_term * dt + stochastic_term * jnp.sqrt(dt)
+
+
+def _next_x(x, inputs, k, forcing, integrator_cls, dt, parameterizations):
+  """Returns `x` after a step of the single-scale model.
+
+  Args:
+    x: The slow variables.
+    inputs: What each of the parameterizations is called with.
+    k: Axis of the slow variables.
+    forcing: The forcing `F`.
+    integrator_cls: Time integrator of the resolved terms.
+    dt: Nondimensional timestep.
+    parameterizations: Corrections added to the integrated step.
+  """
+  x_dot_fn = cx.cpmap(functools.partial(lorenz96_x_term, f=forcing))
+  x_ode = time_integrators.ExplicitODE.from_functions(
+      lambda s: x_dot_fn(s.untag(k)).tag(k)
+  )
+  next_x = integrator_cls(x_ode, dt)(x)
+  for parameterization in parameterizations:
+    next_x += parameterization(inputs, dt)
+  return next_x
+
+
+def _nondim_timestep(dt: float) -> np.timedelta64:
+  # Lorenz96 non dimensional time roughly corresponds to 120h.
+  return np.timedelta64(int(dt * 120 * 3600), 's')
+
+
 class L96Parameterization(Protocol):
   """Protocol class defining the interface for Lorenz96 parameterizations."""
 
@@ -637,13 +769,43 @@ class StochasticLinearParameterization(nnx.Module):
       prognostics: dict[str, cx.Field],
       dt: float,
   ) -> cx.Field:
-    x = prognostics['x']
-    k = x.axes['k']
-    poly_fn = cx.cpmap(lambda x_k: -(self.b0 + self.b1 * x_k))
-    deterministic_term = poly_fn(x.untag(k)).tag(k)
-    randomness = self.random_process.state_values(k)
-    stochastic_term = self.noise_amplitude * randomness
-    return deterministic_term * dt + stochastic_term * jnp.sqrt(dt)
+    k = prognostics['x'].axes['k']
+    return _stochastic_linear_update(
+        prognostics['x'],
+        self.random_process.state_values(k),
+        self.b0,
+        self.b1,
+        self.noise_amplitude,
+        dt,
+    )
+
+
+@nnx.dataclass
+class NamedNoiseLinearParameterization(nnx.Module):
+  """`StochasticLinearParameterization` that reads its noise from its inputs.
+
+  Holds no random process: the model that holds the state of the noise passes
+  its values under `noise_key`, alongside the prognostics.
+  """
+
+  noise_key: str
+  b0: float | nnx.Param = nnx.data(default=0.75218026)
+  b1: float | nnx.Param = nnx.data(default=0.85439536)
+  noise_amplitude: float | nnx.Param = nnx.data(default=1.0)
+
+  def __call__(
+      self,
+      prognostics: dict[str, cx.Field],
+      dt: float,
+  ) -> cx.Field:
+    return _stochastic_linear_update(
+        prognostics['x'],
+        prognostics[self.noise_key],
+        self.b0,
+        self.b1,
+        self.noise_amplitude,
+        dt,
+    )
 
 
 @nnx.dataclass
@@ -701,18 +863,139 @@ class Lorenz96(SingleScaleBase):
 
   @module_utils.ensure_unchanged_state_structure
   def advance(self) -> None:
-    k, f = self.k_axis, self.forcing
     x, time = self.x.get_value(), self.time.get_value()
-    x_dot_fn = cx.cpmap(functools.partial(lorenz96_x_term, f=f))
-    x_ode = time_integrators.ExplicitODE.from_functions(
-        lambda s: x_dot_fn(s.untag(k)).tag(k)
+    next_x = _next_x(
+        x,
+        {'x': x, 'time': time},
+        self.k_axis,
+        self.forcing,
+        self.time_integrator_cls,
+        self.dt,
+        self.parameterizations,
     )
-    next_x = self.time_integrator_cls(x_ode, self.dt)(x)  # pyrefly: ignore[bad-argument-type]
-    for parameterization in self.parameterizations:
-      next_x += parameterization({'x': x, 'time': time}, self.dt)
     self.x.set_value(next_x)
     self.time.set_value(self.time.get_value() + self.timestep)
     advance_random_processes(self)
+
+
+@nnx.dataclass
+class FunctionalLorenz96(functional_api.FunctionalModel):
+  """`Lorenz96` whose state is held by the caller.
+
+  The model holds the random processes its parameterizations read and passes
+  their values to each parameterization by name, alongside the prognostics.
+
+  Attributes:
+    k_axis: Axis of the slow variables.
+    parameterizations: Corrections added to each step, see `Lorenz96`.
+    randomness: Random processes by the name their values are passed under.
+    forcing: The forcing `F`.
+    dt: Nondimensional timestep.
+    time_integrator_cls: Time integrator of the resolved terms.
+  """
+
+  k_axis: cx.Coordinate
+  parameterizations: Sequence[L96Parameterization] = nnx.data(default=())
+  randomness: dict[str, FunctionalCorrelatedNoise] = nnx.data(
+      default_factory=dict
+  )
+  forcing: float | nnx.Param = nnx.data(default=10.0)
+  dt: float = nnx.static(default=0.002, kw_only=True)
+  time_integrator_cls: IntegratorCls = nnx.static(
+      default=time_integrators.RungeKutta4, kw_only=True
+  )
+
+  def __post_init__(self):
+    self.operator = observation_operators.TransformObservationOperator(
+        transforms.SelectKeys(['x', 'time'])
+    )
+
+  def initial_state(self, rng: cx.Field) -> functional_api.State:
+    size = len(self.randomness)
+    keys = cx.cmap(lambda k: tuple(jax.random.split(k, size)))(rng)
+    return typing.SimulationState(
+        prognostics={
+            'x': cx.field(jnp.zeros(self.k_axis.shape), self.k_axis),
+            'time': cx.field(jdt.Datetime(jdt.Timedelta())),
+        },
+        diagnostics={},
+        randomness={
+            name: process.initial_state(key)
+            for (name, process), key in zip(self.randomness.items(), keys)
+        },
+    )
+
+  def assimilate(
+      self,
+      state: functional_api.State,
+      inputs: typing.Observation,
+      dynamic_inputs: functional_api.DynamicInputs,
+  ) -> functional_api.State:
+    del dynamic_inputs  # unused.
+    prognostics = {
+        'x': _slice_last_time(inputs['slow']['x']),
+        'time': _slice_last_time(inputs['slow']['time']),
+    }
+    return dataclasses.replace(state, prognostics=prognostics)
+
+  def advance(
+      self,
+      state: functional_api.State,
+      dynamic_inputs: functional_api.DynamicInputs,
+  ) -> functional_api.State:
+    del dynamic_inputs  # unused.
+    x, time = state.prognostics['x'], state.prognostics['time']
+    noise = {
+        name: process.values_of_state(state.randomness[name], self.k_axis)
+        for name, process in self.randomness.items()
+    }
+    next_x = _next_x(
+        x,
+        {'x': x, 'time': time} | noise,
+        self.k_axis,
+        self.forcing,
+        self.time_integrator_cls,
+        self.dt,
+        self.parameterizations,
+    )
+    return typing.SimulationState(
+        prognostics={'x': next_x, 'time': time + self.timestep},
+        diagnostics=state.diagnostics,
+        randomness={
+            name: process.advanced_state(state.randomness[name])
+            for name, process in self.randomness.items()
+        },
+    )
+
+  def observe(
+      self,
+      state: functional_api.State,
+      queries: typing.Queries,
+      dynamic_inputs: functional_api.DynamicInputs,
+  ) -> typing.Observation:
+    del dynamic_inputs  # unused.
+    result = {}
+    for k, q in queries.items():
+      if k != 'slow':
+        raise ValueError(f'No observation operator for key "{k}"')
+      result[k] = self.operator.observe(state.prognostics, q)
+    return result
+
+  @property
+  def timestep(self) -> np.timedelta64:
+    return _nondim_timestep(self.dt)
+
+  @property
+  def inputs_spec(self):
+    cs = {'x': self.k_axis, 'time': cx.Scalar()}
+    return {
+        'slow': {
+            k: data_specs.CoordSpec.with_any_timedelta(
+                v, optional_timedelta=True
+            )
+            for k, v in cs.items()
+        }
+    }
 
 
 @nnx.dataclass

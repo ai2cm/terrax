@@ -24,6 +24,7 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 from terrax.atmosphere import diagnostics as atmos_diagnostics
+from terrax.core import contexts
 from terrax.core import coordinates
 from terrax.core import learned_transforms
 from terrax.core import observation_operators
@@ -85,6 +86,21 @@ class PrecipitationPlusEvaporationTest(parameterized.TestCase):
     actual = precip_plus_evap(self.tendencies, prognostics=self.prognostics)
     expected_struct = {'precipitation_plus_evaporation_rate': ones_like(grid)}
     chex.assert_trees_all_equal_shapes_and_dtypes(actual, expected_struct)
+
+  def test_extract_precipitation_plus_evaporation_given_inputs(self):
+    # Prognostics passed as `Inputs` with a context are read like a dict.
+    precip_plus_evap = atmos_diagnostics.ExtractPrecipitationPlusEvaporation(
+        ylm_map=spherical_harmonics.FixedYlmMapping(
+            lon_lat_grid=coordinates.LonLatGrid.T21(),
+            ylm_grid=coordinates.SphericalHarmonicGrid.T21(),
+        ),
+        levels=coordinates.SigmaLevels.equidistant(layers=8),
+        sim_units=self.sim_units,
+    )
+    inputs = contexts.Inputs(self.prognostics, contexts.Context())
+    actual = precip_plus_evap(self.tendencies, prognostics=inputs)
+    expected = precip_plus_evap(self.tendencies, prognostics=self.prognostics)
+    chex.assert_trees_all_equal(actual, expected)
 
   def test_extract_precipitation_and_evaporation(self):
     ylm_map = spherical_harmonics.FixedYlmMapping(

@@ -14,6 +14,7 @@
 
 """Module-based API for state fixers in Terrax models."""
 
+from collections.abc import Mapping
 from typing import Protocol
 
 import coordax as cx
@@ -80,7 +81,7 @@ class TemperatureAdjustmentForEnergyBalance(nnx.Module):
       prognostics = args[self.prognostics_arg_key]
     else:
       prognostics = kwargs.get(self.prognostics_arg_key)
-    if not isinstance(prognostics, dict):
+    if not isinstance(prognostics, Mapping):
       raise ValueError(
           f'Prognostics must be a dictionary, got {type(prognostics)=} instead.'
       )

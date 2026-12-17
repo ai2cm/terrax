@@ -14,6 +14,7 @@
 
 """Module-based API for calculating diagnostics of Terrax models."""
 
+from collections.abc import Mapping
 from typing import Literal, Protocol
 
 import coordax as cx
@@ -90,7 +91,7 @@ class ExtractPrecipitationPlusEvaporation(nnx.Module):
       prognostics = args[self.prognostics_arg_key]
     else:
       prognostics = kwargs.get(self.prognostics_arg_key)
-    if not isinstance(prognostics, dict):
+    if not isinstance(prognostics, Mapping):
       raise ValueError(
           f'Prognostics must be a dictionary, got {type(prognostics)=} instead.'
       )
@@ -206,7 +207,7 @@ class ExtractPrecipitationAndEvaporation(nnx.Module):
       prognostics = args[self.prognostics_arg_key]
     else:
       prognostics = kwargs.get(self.prognostics_arg_key)
-    if not isinstance(prognostics, dict):
+    if not isinstance(prognostics, Mapping):
       raise ValueError(
           f'Prognostics must be a dictionary, got {type(prognostics)=} instead.'
       )
@@ -509,7 +510,7 @@ class ExtractEnergyResiduals(nnx.Module):
       prognostics = args[self.prognostics_arg_key]
     else:
       prognostics = kwargs.get(self.prognostics_arg_key)
-    if not isinstance(prognostics, dict):
+    if not isinstance(prognostics, Mapping):
       raise ValueError(
           f'Prognostics must be a dictionary, got {type(prognostics)=} instead.'
       )
@@ -693,7 +694,7 @@ class ExtractColumnEnergyBudget(nnx.Module):
     else:
       prognostics = kwargs[self.prognostics_arg_key]
 
-    if not isinstance(prognostics, dict):
+    if not isinstance(prognostics, Mapping):
       raise ValueError(
           f'Prognostics must be a dictionary, got {type(prognostics)=} instead.'
       )

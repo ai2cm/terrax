@@ -26,6 +26,7 @@ import jax.numpy as jnp
 import jax_datetime as jdt
 import numpy as np
 from terrax.core import api
+from terrax.core import contexts
 from terrax.core import data_specs
 from terrax.core import functional_api
 from terrax.core import module_utils
@@ -140,7 +141,7 @@ class StencilFeatures(transforms.PytreeTransformABC):
       roll_fn = cx.cpmap(functools.partial(jnp.roll, shift=-shift))
       name = self.key if shift == 0 else f'{self.key}{shift:+d}'
       features[name] = roll_fn(x).tag(self.coord)
-    return features
+    return contexts.like(inputs, features)
 
 
 @nnx.dataclass
@@ -785,7 +786,7 @@ class NamedNoiseLinearParameterization(nnx.Module):
   """`StochasticLinearParameterization` that reads its noise from its inputs.
 
   Holds no random process: the model that holds the state of the noise passes
-  its values under `noise_key`, alongside the prognostics.
+  its values under `noise_key` in the randomness of the context of the inputs.
   """
 
   noise_key: str
@@ -795,12 +796,12 @@ class NamedNoiseLinearParameterization(nnx.Module):
 
   def __call__(
       self,
-      prognostics: dict[str, cx.Field],
+      prognostics: contexts.Inputs,
       dt: float,
   ) -> cx.Field:
     return _stochastic_linear_update(
         prognostics['x'],
-        prognostics[self.noise_key],
+        contexts.context_of(prognostics, self).randomness[self.noise_key],
         self.b0,
         self.b1,
         self.noise_amplitude,
@@ -883,7 +884,8 @@ class FunctionalLorenz96(functional_api.FunctionalModel):
   """`Lorenz96` whose state is held by the caller.
 
   The model holds the random processes its parameterizations read and passes
-  their values to each parameterization by name, alongside the prognostics.
+  their values to each parameterization by name, in the randomness of the
+  context of its inputs.
 
   Attributes:
     k_axis: Axis of the slow variables.
@@ -906,11 +908,6 @@ class FunctionalLorenz96(functional_api.FunctionalModel):
   )
 
   def __post_init__(self):
-    reserved = {'x', 'time'} & set(self.randomness)
-    if reserved:
-      raise ValueError(
-          f'Random processes cannot be named after prognostics: {reserved}'
-      )
     self.operator = observation_operators.TransformObservationOperator(
         transforms.SelectKeys(['x', 'time'])
     )
@@ -956,7 +953,9 @@ class FunctionalLorenz96(functional_api.FunctionalModel):
     }
     next_x = _next_x(
         x,
-        {'x': x, 'time': time} | noise,
+        contexts.Inputs(
+            {'x': x, 'time': time}, contexts.Context(randomness=noise)
+        ),
         self.k_axis,
         self.forcing,
         self.time_integrator_cls,

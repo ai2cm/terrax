@@ -160,7 +160,7 @@ def _update_clock(
 
 @nnx.dataclass
 class FunctionalCumulativeDiagnostic(FunctionalDiagnostic):
-  """Tracks cumulative value of a dictionary of fields in a state the caller holds.
+  """Tracks cumulative values of fields in a state the caller holds.
 
   Attributes:
     extract: A callable that computes diagnostic values.
@@ -347,14 +347,18 @@ class FunctionalIntervalDiagnostic(FunctionalDiagnostic):
     # 6-hour cumulative precipitation, with output resolution of up to 2 hours.
     six_hr = np.timedelta64(6, 'h')
     two_hr = np.timedelta64(2, 'h')
-    FunctionalIntervalDiagnostic(get_precip, precip_coords, six_hr, resolution=two_hr)
+    FunctionalIntervalDiagnostic(
+        get_precip, precip_coords, six_hr, resolution=two_hr
+    )
 
     # weekly accumulated temperature, with output resolution of up to 1 day.
     # Note: To obtain a weekly mean, you must explicitly divide the result
     # by the number of accumulation steps (7 in this case) downstream.
     seven_days = np.timedelta64(7, 'D')
     one_day = np.timedelta64(1, 'D')
-    FunctionalIntervalDiagnostic(get_temp, temp_coords, seven_days, resolution=one_day)
+    FunctionalIntervalDiagnostic(
+        get_temp, temp_coords, seven_days, resolution=one_day
+    )
 
   Attributes:
     extract: A callable that computes diagnostic values.
@@ -367,8 +371,8 @@ class FunctionalIntervalDiagnostic(FunctionalDiagnostic):
       `resolution` (and `accumulation_frequency`, if set) must be a multiple of
       `default_timedelta`.
     accumulation_frequency: Optional frequency at which diagnostic values are
-      accumulated in `clock_advanced_state`. If specified, `resolution` must be a
-      multiple of `accumulation_frequency`.
+      accumulated in `clock_advanced_state`. If specified, `resolution` must be
+      a multiple of `accumulation_frequency`.
     include_instant: Whether to include `{k}_instant` diagnostics with values
       from the most recent `updated_state`.
     include_dt_offset: Whether to include `timedelta_since_sub_interval` for the
@@ -647,7 +651,7 @@ class TimeOffsetDiagnosticState:
 
 @nnx.dataclass
 class FunctionalTimeOffsetDiagnostic(FunctionalDiagnostic):
-  """Tracks field values at backwards-looking offsets in a state the caller holds.
+  """Tracks field values at past offsets in a state the caller holds.
 
   The state stores the values extracted at previous simulation steps, and
   `values_of_state` returns those with temporal `offset`. Time is held fixed

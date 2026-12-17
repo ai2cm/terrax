@@ -1123,7 +1123,13 @@ class FunctionalVectorizedGaussianRandomField(nnx.Module):
       correlation_time_type: nnx.Param | RandomnessParam = RandomnessParam,
       correlation_length_type: nnx.Param | RandomnessParam = RandomnessParam,
       variance_type: nnx.Param | RandomnessParam = RandomnessParam,
+      **kwargs,
   ):
+    """Constructs an instance sampling from a clipped normal distribution.
+
+    `kwargs` are further arguments of the class, such as `rngs` and `tag` of
+    `VectorizedGaussianRandomField`.
+    """
     dist = TruncatedNormalDistribution(-clip, clip)
     coord = cx.coords.compose(axis, ylm_map.ylm_grid)
     sampler = DistributionSampler(dist, coord)
@@ -1139,6 +1145,7 @@ class FunctionalVectorizedGaussianRandomField(nnx.Module):
         correlation_time_type=correlation_time_type,
         correlation_length_type=correlation_length_type,
         variance_type=variance_type,
+        **kwargs,
     )
 
   @property
@@ -1253,6 +1260,7 @@ class FunctionalVectorizedGaussianRandomField(nnx.Module):
       ] = RandomnessParam,
       variance_type: type[nnx.Param | RandomnessParam] = RandomnessParam,
       clip: float = 6.0,
+      **kwargs,
   ):
     """Constructs GRF fields with a range of correlation times and lengths.
 
@@ -1282,6 +1290,8 @@ class FunctionalVectorizedGaussianRandomField(nnx.Module):
         selection of the subsets of model parameters.
       clip: Number of standard deviations at which to clip randomness to ensure
         numerical stability.
+      **kwargs: Further arguments of the class, such as `rngs` and `tag` of
+        `VectorizedGaussianRandomField`.
 
     Returns:
       Instance with the specified fields.
@@ -1307,6 +1317,7 @@ class FunctionalVectorizedGaussianRandomField(nnx.Module):
         correlation_time_type=correlation_time_type,
         correlation_length_type=correlation_length_type,
         variance_type=variance_type,
+        **kwargs,
     )
 
 
@@ -1363,45 +1374,6 @@ class VectorizedGaussianRandomField(
     self.rng_step = self._wrap_as_randomness(cx.field(jnp.uint32(0)))
     self.core = self._wrap_as_randomness(self._sample_core(k))
 
-  @classmethod
-  def construct(
-      cls,
-      ylm_map: spherical_harmonics.FixedYlmMapping,
-      dt: float | np.timedelta64,
-      sim_units: units.SimUnits,
-      axis: cx.Coordinate,
-      correlation_times: Sequence[
-          typing.Numeric | typing.Quantity | np.timedelta64
-      ],
-      correlation_lengths: typing.Numeric | typing.Quantity,
-      variances: Sequence[float],
-      clip: float = 6.0,
-      correlation_time_type: nnx.Param | RandomnessParam = RandomnessParam,
-      correlation_length_type: nnx.Param | RandomnessParam = RandomnessParam,
-      variance_type: nnx.Param | RandomnessParam = RandomnessParam,
-      *,
-      rngs: nnx.Rngs,
-      tag: str | None = None,
-  ):
-    dist = TruncatedNormalDistribution(-clip, clip)
-    coord = cx.coords.compose(axis, ylm_map.ylm_grid)
-    sampler = DistributionSampler(dist, coord)
-    return cls(
-        sampler=sampler,
-        ylm_map=ylm_map,
-        dt=dt,
-        sim_units=sim_units,
-        axis=axis,
-        correlation_times=correlation_times,
-        correlation_lengths=correlation_lengths,
-        variances=variances,
-        correlation_time_type=correlation_time_type,
-        correlation_length_type=correlation_length_type,
-        variance_type=variance_type,
-        rngs=rngs,
-        tag=tag,
-    )
-
   def _state(self) -> VectorizedRandomFieldState:
     """Returns the state held in the variables of this module."""
     return VectorizedRandomFieldState(
@@ -1427,68 +1399,6 @@ class VectorizedGaussianRandomField(
       coord: cx.Coordinate | None = None,
   ) -> cx.Field:
     return self.values_of_state(self._state(), coord)
-
-  @classmethod
-  def with_range_of_scales(
-      cls,
-      *,
-      ylm_map: spherical_harmonics.FixedYlmMapping,
-      dt: float | np.timedelta64,
-      sim_units: units.SimUnits,
-      n_fields: int,
-      min_time_hrs: int = 1,
-      max_time_hrs: int = 117,
-      min_length_km: int = 85,
-      max_length_km: int = 10_000,
-      power: float = 4.0,
-      extra_n_constant_fields: int = 0,
-      axis_name: str = 'grf',
-      correlation_time_type: type[
-          nnx.Param | RandomnessParam
-      ] = RandomnessParam,
-      correlation_length_type: type[
-          nnx.Param | RandomnessParam
-      ] = RandomnessParam,
-      variance_type: type[nnx.Param | RandomnessParam] = RandomnessParam,
-      clip: float = 6.0,
-      rngs: nnx.Rngs,
-      tag: str | None = None,
-  ):
-    """Constructs GRF fields with a range of correlation times and lengths.
-
-    Args:
-      rngs: Instance for random number generation.
-      tag: Tag of the state variables.
-      Other arguments are those of
-      `FunctionalVectorizedGaussianRandomField.with_range_of_scales`.
-
-    Returns:
-      VectorizedGaussianRandomField instance with specified fields.
-    """
-    if isinstance(dt, np.timedelta64):
-      dt = sim_units.nondimensionalize_timedelta64(dt)
-    scales = _range_of_scales(
-        n_fields,
-        min_time_hrs,
-        max_time_hrs,
-        min_length_km,
-        max_length_km,
-        power,
-        extra_n_constant_fields,
-        axis_name,
-    )
-    return cls.construct(
-        ylm_map=ylm_map,
-        dt=dt,
-        sim_units=sim_units,
-        **scales,
-        clip=clip,
-        correlation_time_type=correlation_time_type,
-        correlation_length_type=correlation_length_type,
-        variance_type=variance_type,
-        rngs=rngs,
-        tag=tag,
-    )
 
 
 def rewind_samplers(module: nnx.Module) -> None:

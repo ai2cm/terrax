@@ -16,7 +16,7 @@
 import abc
 import dataclasses
 import functools
-from typing import Protocol, Sequence, TypeVar
+from typing import Any, Protocol, Sequence, TypeVar
 import zlib
 
 import coordax as cx
@@ -964,8 +964,69 @@ class GaussianRandomField(RandomProcessModule):
       )
 
 
-class VectorizedGaussianRandomField(RandomProcessModule):
-  """Vectorized version of GaussianRandomField process."""
+def _range_of_scales(
+    n_fields: int,
+    min_time_hrs: int,
+    max_time_hrs: int,
+    min_length_km: int,
+    max_length_km: int,
+    power: float,
+    extra_n_constant_fields: int,
+    axis_name: str,
+) -> dict[str, Any]:
+  """Returns the axis and scales of fields with a range of correlation scales.
+
+  See `FunctionalVectorizedGaussianRandomField.with_range_of_scales`.
+  """
+  times = list(
+      int(t)
+      for t in (
+          np.linspace(
+              min_time_hrs ** (1 / power),
+              max_time_hrs ** (1 / power),
+              n_fields,
+          )
+          ** power
+      )
+  )
+  lengths = list(
+      int(l)
+      for l in (
+          np.linspace(
+              min_length_km ** (1 / power),
+              max_length_km ** (1 / power),
+              n_fields,
+          )
+          ** power
+      )
+  )
+  correlation_times = [f'{t} hours' for t in times]
+  correlation_lengths = [f'{l} km' for l in lengths]
+  variances = [1.0] * n_fields
+
+  if extra_n_constant_fields > 0:
+    constant_time_hrs = 24 * 365 * 1000  # 1000 years in hours
+    constant_length_km = 40_075 * 10  # 10x circumference of earth in km
+    for _ in range(extra_n_constant_fields):
+      correlation_times.append(f'{constant_time_hrs} hours')
+      correlation_lengths.append(f'{constant_length_km} km')
+      variances.append(1.0)
+
+  axis = cx.SizedAxis(axis_name, n_fields + extra_n_constant_fields)
+  return dict(
+      axis=axis,
+      correlation_times=correlation_times,
+      correlation_lengths=correlation_lengths,
+      variances=variances,
+  )
+
+
+class FunctionalVectorizedGaussianRandomField(nnx.Module):
+  """Vectorized Gaussian random fields without state variables.
+
+  Holds the parameters of the fields and no state variables.
+  `VectorizedGaussianRandomField` holds the state in its variables.
+  """
 
   def __init__(
       self,
@@ -982,9 +1043,6 @@ class VectorizedGaussianRandomField(RandomProcessModule):
       correlation_time_type: nnx.Param | RandomnessParam = RandomnessParam,
       correlation_length_type: nnx.Param | RandomnessParam = RandomnessParam,
       variance_type: nnx.Param | RandomnessParam = RandomnessParam,
-      *,
-      rngs: nnx.Rngs,
-      tag: str | None = None,
   ):
     if axis.ndim != 1:
       raise ValueError(f'collection_axis must be 1d, got {axis=}')
@@ -1030,14 +1088,7 @@ class VectorizedGaussianRandomField(RandomProcessModule):
     self.batch_grf_core = nnx.vmap(make_grf, axis_size=self.n_fields)(
         corr_lengths, corr_times, vars_nondim
     )
-
-    super().__init__(samplers={'modal_normal': sampler}, tag=tag)
-
-    # Initializing the state of the process.
-    k, rng = cx.cmap(lambda k: tuple(jax.random.split(k, 2)))(rngs.params())
-    self.state_rng = self._wrap_as_randomness(rng)
-    self.rng_step = self._wrap_as_randomness(cx.field(jnp.uint32(0)))
-    self.core = self._wrap_as_randomness(self._sample_core(k))
+    self.samplers = nnx.Dict({'modal_normal': sampler})
 
   @classmethod
   def construct(
@@ -1055,10 +1106,13 @@ class VectorizedGaussianRandomField(RandomProcessModule):
       correlation_time_type: nnx.Param | RandomnessParam = RandomnessParam,
       correlation_length_type: nnx.Param | RandomnessParam = RandomnessParam,
       variance_type: nnx.Param | RandomnessParam = RandomnessParam,
-      *,
-      rngs: nnx.Rngs,
-      tag: str | None = None,
+      **kwargs,
   ):
+    """Constructs an instance sampling from a clipped normal distribution.
+
+    `kwargs` are further arguments of the class, such as `rngs` and `tag` of
+    `VectorizedGaussianRandomField`.
+    """
     dist = TruncatedNormalDistribution(-clip, clip)
     coord = cx.coords.compose(axis, ylm_map.ylm_grid)
     sampler = DistributionSampler(dist, coord)
@@ -1074,8 +1128,7 @@ class VectorizedGaussianRandomField(RandomProcessModule):
         correlation_time_type=correlation_time_type,
         correlation_length_type=correlation_length_type,
         variance_type=variance_type,
-        rngs=rngs,
-        tag=tag,
+        **kwargs,
     )
 
   @property
@@ -1097,6 +1150,138 @@ class VectorizedGaussianRandomField(RandomProcessModule):
         self.batch_grf_core,
         draws.untag(self.axis, self.batch_grf_core.core_grid),
     ).tag(self.axis, self.batch_grf_core.core_grid)
+
+  @classmethod
+  def with_range_of_scales(
+      cls,
+      *,
+      ylm_map: spherical_harmonics.FixedYlmMapping,
+      dt: float | np.timedelta64,
+      sim_units: units.SimUnits,
+      n_fields: int,
+      min_time_hrs: int = 1,
+      max_time_hrs: int = 117,
+      min_length_km: int = 85,
+      max_length_km: int = 10_000,
+      power: float = 4.0,
+      extra_n_constant_fields: int = 0,
+      axis_name: str = 'grf',
+      correlation_time_type: type[
+          nnx.Param | RandomnessParam
+      ] = RandomnessParam,
+      correlation_length_type: type[
+          nnx.Param | RandomnessParam
+      ] = RandomnessParam,
+      variance_type: type[nnx.Param | RandomnessParam] = RandomnessParam,
+      clip: float = 6.0,
+      **kwargs,
+  ):
+    """Constructs GRF fields with a range of correlation times and lengths.
+
+    This method generates correlation times and lengths for gaussian random
+    fields that range between min and max values. The variance of each field is
+    set to 1.0.
+
+    Args:
+      ylm_map: Spherical harmonic transform defining the default basis.
+      dt: Time step of the random process. If float, must be nondimensionalized.
+      sim_units: Object defining nondimensionalization and physical constants.
+      n_fields: Number of fields to generate with varying correlation scales.
+      min_time_hrs: Minimum time in hours for GRF correlation time.
+      max_time_hrs: Maximum time in hours for GRF correlation time.
+      min_length_km: Minimum length in km for GRF correlation length.
+      max_length_km: Maximum length in km for GRF correlation length.
+      power: Power to raise curve from min to max. Power > 1 results in a convex
+        curve, and therefore more times/powers near the minimum.
+      extra_n_constant_fields: Number of additional trailing fields that are
+        initialized as effectively constant in space and time.
+      axis_name: Name of coordinate axis for vectorized fields.
+      correlation_time_type: Parameter type for correlation time that allows for
+        granular selection of the subsets of model parameters.
+      correlation_length_type: Parameter type for correlation length that allows
+        for granular selection of the subsets of model parameters.
+      variance_type: Parameter type for variance that allows for granular
+        selection of the subsets of model parameters.
+      clip: Number of standard deviations at which to clip randomness to ensure
+        numerical stability.
+      **kwargs: Further arguments of the class, such as `rngs` and `tag` of
+        `VectorizedGaussianRandomField`.
+
+    Returns:
+      Instance with the specified fields.
+    """
+    if isinstance(dt, np.timedelta64):
+      dt = sim_units.nondimensionalize_timedelta64(dt)
+    scales = _range_of_scales(
+        n_fields,
+        min_time_hrs,
+        max_time_hrs,
+        min_length_km,
+        max_length_km,
+        power,
+        extra_n_constant_fields,
+        axis_name,
+    )
+    return cls.construct(
+        ylm_map=ylm_map,
+        dt=dt,
+        sim_units=sim_units,
+        **scales,
+        clip=clip,
+        correlation_time_type=correlation_time_type,
+        correlation_length_type=correlation_length_type,
+        variance_type=variance_type,
+        **kwargs,
+    )
+
+
+class VectorizedGaussianRandomField(
+    FunctionalVectorizedGaussianRandomField, RandomProcessModule
+):
+  """Vectorized version of GaussianRandomField process."""
+
+  def __init__(
+      self,
+      ylm_map: spherical_harmonics.FixedYlmMapping,
+      dt: float | np.timedelta64,
+      sim_units: units.SimUnits,
+      axis: cx.Coordinate,
+      correlation_times: Sequence[
+          typing.Numeric | typing.Quantity | np.timedelta64
+      ],
+      correlation_lengths: typing.Numeric | typing.Quantity,
+      variances: Sequence[float],
+      sampler: Sampler,
+      correlation_time_type: nnx.Param | RandomnessParam = RandomnessParam,
+      correlation_length_type: nnx.Param | RandomnessParam = RandomnessParam,
+      variance_type: nnx.Param | RandomnessParam = RandomnessParam,
+      *,
+      rngs: nnx.Rngs,
+      tag: str | None = None,
+  ):
+    FunctionalVectorizedGaussianRandomField.__init__(
+        self,
+        ylm_map=ylm_map,
+        dt=dt,
+        sim_units=sim_units,
+        axis=axis,
+        correlation_times=correlation_times,
+        correlation_lengths=correlation_lengths,
+        variances=variances,
+        sampler=sampler,
+        correlation_time_type=correlation_time_type,
+        correlation_length_type=correlation_length_type,
+        variance_type=variance_type,
+    )
+    RandomProcessModule.__init__(
+        self, samplers={'modal_normal': sampler}, tag=tag
+    )
+
+    # Initializing the state of the process.
+    k, rng = cx.cmap(lambda k: tuple(jax.random.split(k, 2)))(rngs.params())
+    self.state_rng = self._wrap_as_randomness(rng)
+    self.rng_step = self._wrap_as_randomness(cx.field(jnp.uint32(0)))
+    self.core = self._wrap_as_randomness(self._sample_core(k))
 
   def unconditional_sample(self, rng: cx.Field) -> None:
     k, next_rng = cx.cmap(lambda k: tuple(jax.random.split(k, 2)))(rng)
@@ -1139,118 +1324,6 @@ class VectorizedGaussianRandomField(RandomProcessModule):
           f'Interpolation is not supported yet, requested {coord=} '
           f'but the process is defined on {self.ylm_map.lon_lat_grid=}'
       )
-
-  @classmethod
-  def with_range_of_scales(
-      cls,
-      *,
-      ylm_map: spherical_harmonics.FixedYlmMapping,
-      dt: float | np.timedelta64,
-      sim_units: units.SimUnits,
-      n_fields: int,
-      min_time_hrs: int = 1,
-      max_time_hrs: int = 117,
-      min_length_km: int = 85,
-      max_length_km: int = 10_000,
-      power: float = 4.0,
-      extra_n_constant_fields: int = 0,
-      axis_name: str = 'grf',
-      correlation_time_type: type[
-          nnx.Param | RandomnessParam
-      ] = RandomnessParam,
-      correlation_length_type: type[
-          nnx.Param | RandomnessParam
-      ] = RandomnessParam,
-      variance_type: type[nnx.Param | RandomnessParam] = RandomnessParam,
-      clip: float = 6.0,
-      rngs: nnx.Rngs,
-      tag: str | None = None,
-  ):
-    """Constructs GRF fields with a range of correlation times and lengths.
-
-    This method generates correlation times and lengths for gaussian random
-    fields that range between min and max values. The variance of each field is
-    set to 1.0.
-
-    Args:
-      ylm_map: Spherical harmonic transform defining the default basis.
-      dt: Time step of the random process. If float, must be nondimensionalized.
-      sim_units: Object defining nondimensionalization and physical constants.
-      n_fields: Number of fields to generate with varying correlation scales.
-      min_time_hrs: Minimum time in hours for GRF correlation time.
-      max_time_hrs: Maximum time in hours for GRF correlation time.
-      min_length_km: Minimum length in km for GRF correlation length.
-      max_length_km: Maximum length in km for GRF correlation length.
-      power: Power to raise curve from min to max. Power > 1 results in a convex
-        curve, and therefore more times/powers near the minimum.
-      extra_n_constant_fields: Number of additional trailing fields that are
-        initialized as effectively constant in space and time.
-      axis_name: Name of coordinate axis for vectorized fields.
-      correlation_time_type: Parameter type for correlation time that allows for
-        granular selection of the subsets of model parameters.
-      correlation_length_type: Parameter type for correlation length that allows
-        for granular selection of the subsets of model parameters.
-      variance_type: Parameter type for variance that allows for granular
-        selection of the subsets of model parameters.
-      clip: Number of standard deviations at which to clip randomness to ensure
-        numerical stability.
-      rngs: Instance for random number generation.
-
-    Returns:
-      VectorizedGaussianRandomField instance with specified fields.
-    """
-    if isinstance(dt, np.timedelta64):
-      dt = sim_units.nondimensionalize_timedelta64(dt)
-    times = list(
-        int(t)
-        for t in (
-            np.linspace(
-                min_time_hrs ** (1 / power),
-                max_time_hrs ** (1 / power),
-                n_fields,
-            )
-            ** power
-        )
-    )
-    lengths = list(
-        int(l)
-        for l in (
-            np.linspace(
-                min_length_km ** (1 / power),
-                max_length_km ** (1 / power),
-                n_fields,
-            )
-            ** power
-        )
-    )
-    correlation_times = [f'{t} hours' for t in times]
-    correlation_lengths = [f'{l} km' for l in lengths]
-    variances = [1.0] * n_fields
-
-    if extra_n_constant_fields > 0:
-      constant_time_hrs = 24 * 365 * 1000  # 1000 years in hours
-      constant_length_km = 40_075 * 10  # 10x circumference of earth in km
-      for _ in range(extra_n_constant_fields):
-        correlation_times.append(f'{constant_time_hrs} hours')
-        correlation_lengths.append(f'{constant_length_km} km')
-        variances.append(1.0)
-
-    axis = cx.SizedAxis(axis_name, n_fields + extra_n_constant_fields)
-    return cls.construct(
-        ylm_map=ylm_map,
-        dt=dt,
-        sim_units=sim_units,
-        axis=axis,
-        correlation_times=correlation_times,
-        correlation_lengths=correlation_lengths,
-        variances=variances,
-        clip=clip,
-        correlation_time_type=correlation_time_type,
-        correlation_length_type=correlation_length_type,
-        variance_type=variance_type,
-        rngs=rngs,
-        tag=tag,
-    )
 
 
 def rewind_samplers(module: nnx.Module) -> None:

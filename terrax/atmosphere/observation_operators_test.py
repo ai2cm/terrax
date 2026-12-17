@@ -187,8 +187,9 @@ class ObservationOperatorsTest(parameterized.TestCase):
     exponent = 287.0 * 0.0065 / 9.80616
     expected = (t_ref + 5.0) * (100000.0 / p_low) ** exponent
     np.testing.assert_allclose(t_lapse[-1], expected, rtol=5e-3)
-    self.assertTrue(np.all(np.isfinite(
-        outputs['lapse_rate']['geopotential'].data)))
+    self.assertTrue(
+        np.all(np.isfinite(outputs['lapse_rate']['geopotential'].data))
+    )
     # Geopotential decreases below ground (higher pressure -> lower height).
     z_lapse = outputs['lapse_rate']['geopotential'].data
     self.assertTrue(np.all(z_lapse[-1] < z_lapse[-2]))

@@ -2236,9 +2236,9 @@ class StreamNorm(ContextTransformABC):
     self.shared_mask_key = shared_mask_key
 
   def call_with_inputs(self, inputs: contexts.Inputs) -> contexts.Inputs:
+    """Normalizes inputs and optionally updates statistics."""
     context = inputs.context
     inputs = inputs.fields
-    """Normalizes inputs and optionally updates statistics."""
     if self.compute_masks is not None:
       masks = contexts.call_with_context(self.compute_masks, inputs, context)
       if self.shared_mask_key is not None:
@@ -2337,7 +2337,7 @@ class ToNodal(PytreeFieldTransformABC):
 
 
 @nnx.dataclass
-class NodalToModal(ContextTransformABC, pytree=True):
+class NodalToModal(PytreeTransformABC):
   """Converts nodal fields to modal, passing non-nodal fields through.
 
   Shortcut for ``FilterByCoord(types=LonLatGrid)`` + ``ToModal``.
@@ -2369,22 +2369,17 @@ class NodalToModal(ContextTransformABC, pytree=True):
     self._filter = FilterByCoord(types=coordinates.LonLatGrid)
     self._transform = ToModal(self.ylm_map)
 
-  def call_with_inputs(self, inputs: contexts.Inputs) -> contexts.Inputs:
-    context = inputs.context
-    inputs = inputs.fields
+  def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     to_transform = self._filter(inputs)
     if self.include_remaining:
       keep_as_is = {k: v for k, v in inputs.items() if k not in to_transform}
     else:
       keep_as_is = {}
-    transformed = contexts.call_with_context(
-        self._transform, to_transform, context
-    )
-    return contexts.Inputs(transformed | keep_as_is, context)
+    return self._transform(to_transform) | keep_as_is
 
 
 @nnx.dataclass
-class ModalToNodal(ContextTransformABC, pytree=True):
+class ModalToNodal(PytreeTransformABC):
   """Converts modal fields to nodal, passing non-modal fields through.
 
   Shortcut for ``FilterByCoord(types=SphericalHarmonicGrid)`` + ``ToNodal``.
@@ -2416,18 +2411,13 @@ class ModalToNodal(ContextTransformABC, pytree=True):
     self._filter = FilterByCoord(types=coordinates.SphericalHarmonicGrid)
     self._transform = ToNodal(self.ylm_map)
 
-  def call_with_inputs(self, inputs: contexts.Inputs) -> contexts.Inputs:
-    context = inputs.context
-    inputs = inputs.fields
+  def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     to_transform = self._filter(inputs)
     if self.include_remaining:
       keep_as_is = {k: v for k, v in inputs.items() if k not in to_transform}
     else:
       keep_as_is = {}
-    transformed = contexts.call_with_context(
-        self._transform, to_transform, context
-    )
-    return contexts.Inputs(transformed | keep_as_is, context)
+    return self._transform(to_transform) | keep_as_is
 
 
 @nnx.dataclass

@@ -82,7 +82,8 @@ class StandardVariablesObservationOperator(
     """Observes fields in `query` on pressure/lon/lat coords from YLM `inputs`.
 
     Args:
-      inputs: A dictionary of fields in spherical harmonic representation.
+      inputs: Fields in spherical harmonic representation, with the context
+        of the model observing them.
       query: A dictionary specifying coordinates of the queried fields.
 
     Returns:

@@ -247,6 +247,7 @@ class ObservationOperatorWithRenaming(ObservationOperatorABC):
       inputs: contexts.Inputs,
       query: typing.Query,
   ) -> dict[str, cx.Field]:
+    """Returns observations for `query` matched against `self.fields`."""
     context = inputs.context
     inputs = inputs.fields
     renamed_query = {self.renaming_dict.get(k, k): v for k, v in query.items()}

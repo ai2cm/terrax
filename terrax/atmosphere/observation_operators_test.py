@@ -98,6 +98,46 @@ class ObservationOperatorsTest(parameterized.TestCase):
     for key in query:
       self.assertEqual(cx.get_coordinate(actual[key]), query[key])
 
+  def test_correction_reads_inputs_that_are_not_state(self):
+    pressure_levels = coordinates.PressureLevels.with_13_era5_levels()
+    target_coords = cx.coords.compose(pressure_levels, self.grid)
+    kwargs = dict(
+        ylm_map=self.ylm_map,
+        orography=self.orography_module,
+        levels=pressure_levels,
+        sim_units=self.sim_units,
+    )
+    uncorrected = observation_operators.StandardVariablesObservationOperator(
+        **kwargs, observation_correction=None
+    )
+    state_keys = tuple(k for k in self.prognostic_fields if k != 'time')
+    corrected = observation_operators.StandardVariablesObservationOperator(
+        **kwargs,
+        observation_correction=lambda x: {'temperature': x['offset']},
+        state_keys=state_keys,
+    )
+    # On the lon-lat grid, so it could not be converted as a part of the state.
+    offset = cx.field(np.full(target_coords.shape, 2.0), target_coords)
+    query = {'temperature': target_coords, 'specific_humidity': target_coords}
+    expected = uncorrected.observe(inputs=self.prognostic_fields, query=query)
+    actual = corrected.observe(
+        inputs=self.prognostic_fields | {'offset': offset}, query=query
+    )
+    with self.subTest('correction_reads_input'):
+      cx.testing.assert_fields_allclose(
+          actual['temperature'], expected['temperature'] + offset
+      )
+    with self.subTest('other_variables_unchanged'):
+      cx.testing.assert_fields_allclose(
+          actual['specific_humidity'], expected['specific_humidity']
+      )
+    with self.subTest('input_is_not_observed'):
+      with self.assertRaisesRegex(ValueError, "'offset' not in"):
+        corrected.observe(
+            inputs=self.prognostic_fields | {'offset': offset},
+            query={'offset': target_coords},
+        )
+
   def test_lapse_rate_below_ground_extrapolation_on_hybrid_levels(self):
     hybrid_levels = coordinates.HybridLevels.ecmwf137_interpolated(32)
     coords = cx.coords.compose(hybrid_levels, self.ylm_grid)

@@ -30,6 +30,7 @@ from terrax.core import module_utils
 from terrax.core import observation_operators
 from terrax.core import spherical_harmonics
 from terrax.core import transforms
+from terrax.core import typing
 
 
 class MockMethod(nnx.Module):
@@ -407,8 +408,10 @@ class DiagnosticsTest(parameterized.TestCase):
   def test_instant_diagnostic_state_held_by_caller(self):
     x_coord = cx.SizedAxis('x', 3)
     extract = lambda x, *args, **kwargs: x
-    diagnostic = diagnostics.InstantDiagnostic(extract, {'a': x_coord})
-    module_state_before = nnx.state(diagnostic)
+    diagnostic = diagnostics.FunctionalInstantDiagnostic(extract, {'a': x_coord})
+    with self.subTest('holds_no_state'):
+      state_variables = nnx.state(diagnostic, typing.SimulationVariable)
+      self.assertEmpty(jax.tree.leaves(state_variables))
     state = diagnostic.initial_state()
     with self.subTest('initial_state_is_zero'):
       chex.assert_trees_all_equal(
@@ -422,8 +425,6 @@ class DiagnosticsTest(parameterized.TestCase):
       chex.assert_trees_all_equal(
           diagnostic.values_of_state(state), {'a': value}
       )
-    with self.subTest('module_is_unchanged'):
-      chex.assert_trees_all_equal(nnx.state(diagnostic), module_state_before)
     with self.subTest('unknown_key_raises'):
       with self.assertRaisesRegex(KeyError, 'not in extract_coords'):
         diagnostic.updated_state(state, {'b': value})
@@ -490,12 +491,15 @@ class DiagnosticsTest(parameterized.TestCase):
   def test_interval_diagnostic_state_held_by_caller_expected_values(self):
     y_coord = cx.SizedAxis('y', 5)
     extract = lambda x, *args, **kwargs: {'increasing': x['increasing']}
-    diagnostic = diagnostics.IntervalDiagnostic(
+    diagnostic = diagnostics.FunctionalIntervalDiagnostic(
         extract,
         {'increasing': y_coord},
         interval=np.timedelta64(3, 'h'),
         resolution=np.timedelta64(1, 'h'),
     )
+    with self.subTest('holds_no_state'):
+      state_variables = nnx.state(diagnostic, typing.SimulationVariable)
+      self.assertEmpty(jax.tree.leaves(state_variables))
     state = diagnostic.initial_state()
     one_hour = {'timedelta': jdt.to_timedelta(1, 'h')}
     for i in range(1, 6):

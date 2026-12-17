@@ -16,7 +16,7 @@
 import abc
 import dataclasses
 import functools
-from typing import Protocol, Sequence, TypeVar
+from typing import Any, Protocol, Sequence, TypeVar
 import zlib
 
 import coordax as cx
@@ -964,10 +964,67 @@ class GaussianRandomField(RandomProcessModule):
       )
 
 
+def _range_of_scales(
+    n_fields: int,
+    min_time_hrs: int,
+    max_time_hrs: int,
+    min_length_km: int,
+    max_length_km: int,
+    power: float,
+    extra_n_constant_fields: int,
+    axis_name: str,
+) -> dict[str, Any]:
+  """Returns the axis and scales of fields with a range of correlation scales.
+
+  See `FunctionalVectorizedGaussianRandomField.with_range_of_scales`.
+  """
+  times = list(
+      int(t)
+      for t in (
+          np.linspace(
+              min_time_hrs ** (1 / power),
+              max_time_hrs ** (1 / power),
+              n_fields,
+          )
+          ** power
+      )
+  )
+  lengths = list(
+      int(l)
+      for l in (
+          np.linspace(
+              min_length_km ** (1 / power),
+              max_length_km ** (1 / power),
+              n_fields,
+          )
+          ** power
+      )
+  )
+  correlation_times = [f'{t} hours' for t in times]
+  correlation_lengths = [f'{l} km' for l in lengths]
+  variances = [1.0] * n_fields
+
+  if extra_n_constant_fields > 0:
+    constant_time_hrs = 24 * 365 * 1000  # 1000 years in hours
+    constant_length_km = 40_075 * 10  # 10x circumference of earth in km
+    for _ in range(extra_n_constant_fields):
+      correlation_times.append(f'{constant_time_hrs} hours')
+      correlation_lengths.append(f'{constant_length_km} km')
+      variances.append(1.0)
+
+  axis = cx.SizedAxis(axis_name, n_fields + extra_n_constant_fields)
+  return dict(
+      axis=axis,
+      correlation_times=correlation_times,
+      correlation_lengths=correlation_lengths,
+      variances=variances,
+  )
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class VectorizedRandomFieldState:
-  """State of a `VectorizedGaussianRandomField`, held outside the module.
+  """State of a `FunctionalVectorizedGaussianRandomField`, held by the caller.
 
   Attributes:
     state_rng: The key that the draws of `advanced_state` derive from.
@@ -980,12 +1037,13 @@ class VectorizedRandomFieldState:
   core: cx.Field
 
 
-class VectorizedGaussianRandomField(RandomProcessModule):
-  """Vectorized version of GaussianRandomField process.
 
-  The state can be held in the module, with `unconditional_sample`, `advance`
-  and `state_values`, or by the caller, with `initial_state`, `advanced_state`
-  and `values_of_state`. The first three methods call the last three.
+class FunctionalVectorizedGaussianRandomField(nnx.Module):
+  """Vectorized Gaussian random fields whose state is held by the caller.
+
+  Holds the parameters of the fields and no state variables: `initial_state`
+  and `advanced_state` return a state and `values_of_state` evaluates one.
+  `VectorizedGaussianRandomField` holds the same state in its variables.
   """
 
   def __init__(
@@ -1003,9 +1061,6 @@ class VectorizedGaussianRandomField(RandomProcessModule):
       correlation_time_type: nnx.Param | RandomnessParam = RandomnessParam,
       correlation_length_type: nnx.Param | RandomnessParam = RandomnessParam,
       variance_type: nnx.Param | RandomnessParam = RandomnessParam,
-      *,
-      rngs: nnx.Rngs,
-      tag: str | None = None,
   ):
     if axis.ndim != 1:
       raise ValueError(f'collection_axis must be 1d, got {axis=}')
@@ -1051,8 +1106,257 @@ class VectorizedGaussianRandomField(RandomProcessModule):
     self.batch_grf_core = nnx.vmap(make_grf, axis_size=self.n_fields)(
         corr_lengths, corr_times, vars_nondim
     )
+    self.samplers = nnx.Dict({'modal_normal': sampler})
 
-    super().__init__(samplers={'modal_normal': sampler}, tag=tag)
+  @classmethod
+  def construct(
+      cls,
+      ylm_map: spherical_harmonics.FixedYlmMapping,
+      dt: float | np.timedelta64,
+      sim_units: units.SimUnits,
+      axis: cx.Coordinate,
+      correlation_times: Sequence[
+          typing.Numeric | typing.Quantity | np.timedelta64
+      ],
+      correlation_lengths: typing.Numeric | typing.Quantity,
+      variances: Sequence[float],
+      clip: float = 6.0,
+      correlation_time_type: nnx.Param | RandomnessParam = RandomnessParam,
+      correlation_length_type: nnx.Param | RandomnessParam = RandomnessParam,
+      variance_type: nnx.Param | RandomnessParam = RandomnessParam,
+  ):
+    dist = TruncatedNormalDistribution(-clip, clip)
+    coord = cx.coords.compose(axis, ylm_map.ylm_grid)
+    sampler = DistributionSampler(dist, coord)
+    return cls(
+        sampler=sampler,
+        ylm_map=ylm_map,
+        dt=dt,
+        sim_units=sim_units,
+        axis=axis,
+        correlation_times=correlation_times,
+        correlation_lengths=correlation_lengths,
+        variances=variances,
+        correlation_time_type=correlation_time_type,
+        correlation_length_type=correlation_length_type,
+        variance_type=variance_type,
+    )
+
+  @property
+  def sampler(self) -> Sampler:
+    return self.samplers['modal_normal']
+
+  @property
+  def event_shape(self) -> tuple[int, ...]:
+    return tuple([self.n_fields])
+
+  def _sample_core(self, rng: cx.Field) -> cx.Field:
+    """Samples the core state of a collection of gaussian random fields."""
+    # Draw from sampler outside vmap to handle stateful samplers correctly.
+    draws = self.sampler.draw(rng)
+    # Apply per-field GRF sigma weighting inside vmap.
+    sample_single = lambda grf, draw: grf.sample_core_from_draw(draw)
+    sample_collection = nnx.vmap(sample_single, in_axes=(0, 0))
+    return cx.cmap(sample_collection, vmap=nnx.vmap, out_axes='leading')(
+        self.batch_grf_core,
+        draws.untag(self.axis, self.batch_grf_core.core_grid),
+    ).tag(self.axis, self.batch_grf_core.core_grid)
+
+  def initial_state(self, rng: cx.Field) -> VectorizedRandomFieldState:
+    """Returns an unconditional sample from the process as a state.
+
+    Draws from `self.sampler`, so the module is left unchanged only when the
+    sampler holds no state (as `DistributionSampler` does).
+
+    Args:
+      rng: The key to sample with.
+    """
+    k, next_rng = cx.cmap(lambda k: tuple(jax.random.split(k, 2)))(rng)
+    return VectorizedRandomFieldState(
+        state_rng=next_rng,
+        rng_step=cx.field(jnp.zeros(k.shape, jnp.uint32), k.coordinate),
+        core=self._sample_core(k),
+    )
+
+  def advanced_state(
+      self, state: VectorizedRandomFieldState
+  ) -> VectorizedRandomFieldState:
+    """Returns `state` advanced by one step of the process.
+
+    Draws from `self.sampler`, so the module is left unchanged only when the
+    sampler holds no state (as `DistributionSampler` does).
+
+    Args:
+      state: The state to advance.
+    """
+    rng, step = state.state_rng, state.rng_step
+    draw_rng = cx.cmap(_advance_prng_key)(rng, step)
+    # Draw from sampler outside vmap to handle stateful samplers correctly.
+    draws = self.sampler.draw(draw_rng)
+    # Apply per-field AR(1) dynamics inside vmap.
+    advance_single = lambda grf, core, draw: grf.advance_core_from_draw(
+        core, draw
+    )
+    advance_collection = nnx.vmap(advance_single, in_axes=(0, 0, 0))
+    next_core = cx.cmap(advance_collection, vmap=nnx.vmap, out_axes='leading')(
+        self.batch_grf_core,
+        state.core.untag(self.axis, self.batch_grf_core.core_grid),
+        draws.untag(self.axis, self.batch_grf_core.core_grid),
+    ).tag(self.axis, self.batch_grf_core.core_grid)
+    return VectorizedRandomFieldState(
+        state_rng=rng, rng_step=step + 1, core=next_core
+    )
+
+  def values_of_state(
+      self,
+      state: VectorizedRandomFieldState,
+      coord: cx.Coordinate | None = None,
+  ) -> cx.Field:
+    """Returns the values of `state` evaluated on `coord`.
+
+    Args:
+      state: The state to evaluate.
+      coord: The modal or nodal grid of the process. Defaults to the nodal
+        grid.
+    """
+    if coord is None:
+      coord = self.ylm_map.lon_lat_grid
+    if coord == self.ylm_map.ylm_grid:
+      return state.core
+    elif coord == self.ylm_map.lon_lat_grid:
+      return self.ylm_map.to_nodal(state.core)
+    else:
+      raise ValueError(
+          f'Interpolation is not supported yet, requested {coord=} '
+          f'but the process is defined on {self.ylm_map.lon_lat_grid=}'
+      )
+
+  @classmethod
+  def with_range_of_scales(
+      cls,
+      *,
+      ylm_map: spherical_harmonics.FixedYlmMapping,
+      dt: float | np.timedelta64,
+      sim_units: units.SimUnits,
+      n_fields: int,
+      min_time_hrs: int = 1,
+      max_time_hrs: int = 117,
+      min_length_km: int = 85,
+      max_length_km: int = 10_000,
+      power: float = 4.0,
+      extra_n_constant_fields: int = 0,
+      axis_name: str = 'grf',
+      correlation_time_type: type[
+          nnx.Param | RandomnessParam
+      ] = RandomnessParam,
+      correlation_length_type: type[
+          nnx.Param | RandomnessParam
+      ] = RandomnessParam,
+      variance_type: type[nnx.Param | RandomnessParam] = RandomnessParam,
+      clip: float = 6.0,
+  ):
+    """Constructs GRF fields with a range of correlation times and lengths.
+
+    This method generates correlation times and lengths for gaussian random
+    fields that range between min and max values. The variance of each field is
+    set to 1.0.
+
+    Args:
+      ylm_map: Spherical harmonic transform defining the default basis.
+      dt: Time step of the random process. If float, must be nondimensionalized.
+      sim_units: Object defining nondimensionalization and physical constants.
+      n_fields: Number of fields to generate with varying correlation scales.
+      min_time_hrs: Minimum time in hours for GRF correlation time.
+      max_time_hrs: Maximum time in hours for GRF correlation time.
+      min_length_km: Minimum length in km for GRF correlation length.
+      max_length_km: Maximum length in km for GRF correlation length.
+      power: Power to raise curve from min to max. Power > 1 results in a convex
+        curve, and therefore more times/powers near the minimum.
+      extra_n_constant_fields: Number of additional trailing fields that are
+        initialized as effectively constant in space and time.
+      axis_name: Name of coordinate axis for vectorized fields.
+      correlation_time_type: Parameter type for correlation time that allows for
+        granular selection of the subsets of model parameters.
+      correlation_length_type: Parameter type for correlation length that allows
+        for granular selection of the subsets of model parameters.
+      variance_type: Parameter type for variance that allows for granular
+        selection of the subsets of model parameters.
+      clip: Number of standard deviations at which to clip randomness to ensure
+        numerical stability.
+
+    Returns:
+      Instance with the specified fields.
+    """
+    if isinstance(dt, np.timedelta64):
+      dt = sim_units.nondimensionalize_timedelta64(dt)
+    scales = _range_of_scales(
+        n_fields,
+        min_time_hrs,
+        max_time_hrs,
+        min_length_km,
+        max_length_km,
+        power,
+        extra_n_constant_fields,
+        axis_name,
+    )
+    return cls.construct(
+        ylm_map=ylm_map,
+        dt=dt,
+        sim_units=sim_units,
+        **scales,
+        clip=clip,
+        correlation_time_type=correlation_time_type,
+        correlation_length_type=correlation_length_type,
+        variance_type=variance_type,
+    )
+
+
+class VectorizedGaussianRandomField(
+    FunctionalVectorizedGaussianRandomField, RandomProcessModule
+):
+  """Vectorized version of GaussianRandomField process.
+
+  Holds the state of a `FunctionalVectorizedGaussianRandomField` in its
+  variables: `unconditional_sample`, `advance` and `state_values` call
+  `initial_state`, `advanced_state` and `values_of_state` with it.
+  """
+
+  def __init__(
+      self,
+      ylm_map: spherical_harmonics.FixedYlmMapping,
+      dt: float | np.timedelta64,
+      sim_units: units.SimUnits,
+      axis: cx.Coordinate,
+      correlation_times: Sequence[
+          typing.Numeric | typing.Quantity | np.timedelta64
+      ],
+      correlation_lengths: typing.Numeric | typing.Quantity,
+      variances: Sequence[float],
+      sampler: Sampler,
+      correlation_time_type: nnx.Param | RandomnessParam = RandomnessParam,
+      correlation_length_type: nnx.Param | RandomnessParam = RandomnessParam,
+      variance_type: nnx.Param | RandomnessParam = RandomnessParam,
+      *,
+      rngs: nnx.Rngs,
+      tag: str | None = None,
+  ):
+    FunctionalVectorizedGaussianRandomField.__init__(
+        self,
+        ylm_map=ylm_map,
+        dt=dt,
+        sim_units=sim_units,
+        axis=axis,
+        correlation_times=correlation_times,
+        correlation_lengths=correlation_lengths,
+        variances=variances,
+        sampler=sampler,
+        correlation_time_type=correlation_time_type,
+        correlation_length_type=correlation_length_type,
+        variance_type=variance_type,
+    )
+    RandomProcessModule.__init__(
+        self, samplers={'modal_normal': sampler}, tag=tag
+    )
 
     # Initializing the state of the process.
     k, rng = cx.cmap(lambda k: tuple(jax.random.split(k, 2)))(rngs.params())
@@ -1098,99 +1402,6 @@ class VectorizedGaussianRandomField(RandomProcessModule):
         rngs=rngs,
         tag=tag,
     )
-
-  @property
-  def sampler(self) -> Sampler:
-    return self.samplers['modal_normal']
-
-  @property
-  def event_shape(self) -> tuple[int, ...]:
-    return tuple([self.n_fields])
-
-  def _sample_core(self, rng: cx.Field) -> cx.Field:
-    """Samples the core state of a collection of gaussian random fields."""
-    # Draw from sampler outside vmap to handle stateful samplers correctly.
-    draws = self.sampler.draw(rng)
-    # Apply per-field GRF sigma weighting inside vmap.
-    sample_single = lambda grf, draw: grf.sample_core_from_draw(draw)
-    sample_collection = nnx.vmap(sample_single, in_axes=(0, 0))
-    return cx.cmap(sample_collection, vmap=nnx.vmap, out_axes='leading')(
-        self.batch_grf_core,
-        draws.untag(self.axis, self.batch_grf_core.core_grid),
-    ).tag(self.axis, self.batch_grf_core.core_grid)
-
-  def initial_state(self, rng: cx.Field) -> VectorizedRandomFieldState:
-    """Returns an unconditional sample from the process as a state.
-
-    Does not read or write the state variables of this module. It draws from
-    `self.sampler`, so the module is left unchanged only when the sampler holds
-    no state (as `DistributionSampler` does).
-
-    Args:
-      rng: The key to sample with.
-    """
-    k, next_rng = cx.cmap(lambda k: tuple(jax.random.split(k, 2)))(rng)
-    return VectorizedRandomFieldState(
-        state_rng=next_rng,
-        rng_step=cx.field(jnp.zeros(k.shape, jnp.uint32), k.coordinate),
-        core=self._sample_core(k),
-    )
-
-  def advanced_state(
-      self, state: VectorizedRandomFieldState
-  ) -> VectorizedRandomFieldState:
-    """Returns `state` advanced by one step of the process.
-
-    Does not read or write the state variables of this module. It draws from
-    `self.sampler`, so the module is left unchanged only when the sampler holds
-    no state (as `DistributionSampler` does).
-
-    Args:
-      state: The state to advance.
-    """
-    rng, step = state.state_rng, state.rng_step
-    draw_rng = cx.cmap(_advance_prng_key)(rng, step)
-    # Draw from sampler outside vmap to handle stateful samplers correctly.
-    draws = self.sampler.draw(draw_rng)
-    # Apply per-field AR(1) dynamics inside vmap.
-    advance_single = lambda grf, core, draw: grf.advance_core_from_draw(
-        core, draw
-    )
-    advance_collection = nnx.vmap(advance_single, in_axes=(0, 0, 0))
-    next_core = cx.cmap(advance_collection, vmap=nnx.vmap, out_axes='leading')(
-        self.batch_grf_core,
-        state.core.untag(self.axis, self.batch_grf_core.core_grid),
-        draws.untag(self.axis, self.batch_grf_core.core_grid),
-    ).tag(self.axis, self.batch_grf_core.core_grid)
-    return VectorizedRandomFieldState(
-        state_rng=rng, rng_step=step + 1, core=next_core
-    )
-
-  def values_of_state(
-      self,
-      state: VectorizedRandomFieldState,
-      coord: cx.Coordinate | None = None,
-  ) -> cx.Field:
-    """Returns the values of `state` evaluated on `coord`.
-
-    Does not read or write the state of this module.
-
-    Args:
-      state: The state to evaluate.
-      coord: The modal or nodal grid of the process. Defaults to the nodal
-        grid.
-    """
-    if coord is None:
-      coord = self.ylm_map.lon_lat_grid
-    if coord == self.ylm_map.ylm_grid:
-      return state.core
-    elif coord == self.ylm_map.lon_lat_grid:
-      return self.ylm_map.to_nodal(state.core)
-    else:
-      raise ValueError(
-          f'Interpolation is not supported yet, requested {coord=} '
-          f'but the process is defined on {self.ylm_map.lon_lat_grid=}'
-      )
 
   def _state(self) -> VectorizedRandomFieldState:
     """Returns the state held in the variables of this module."""
@@ -1246,82 +1457,32 @@ class VectorizedGaussianRandomField(RandomProcessModule):
   ):
     """Constructs GRF fields with a range of correlation times and lengths.
 
-    This method generates correlation times and lengths for gaussian random
-    fields that range between min and max values. The variance of each field is
-    set to 1.0.
-
     Args:
-      ylm_map: Spherical harmonic transform defining the default basis.
-      dt: Time step of the random process. If float, must be nondimensionalized.
-      sim_units: Object defining nondimensionalization and physical constants.
-      n_fields: Number of fields to generate with varying correlation scales.
-      min_time_hrs: Minimum time in hours for GRF correlation time.
-      max_time_hrs: Maximum time in hours for GRF correlation time.
-      min_length_km: Minimum length in km for GRF correlation length.
-      max_length_km: Maximum length in km for GRF correlation length.
-      power: Power to raise curve from min to max. Power > 1 results in a convex
-        curve, and therefore more times/powers near the minimum.
-      extra_n_constant_fields: Number of additional trailing fields that are
-        initialized as effectively constant in space and time.
-      axis_name: Name of coordinate axis for vectorized fields.
-      correlation_time_type: Parameter type for correlation time that allows for
-        granular selection of the subsets of model parameters.
-      correlation_length_type: Parameter type for correlation length that allows
-        for granular selection of the subsets of model parameters.
-      variance_type: Parameter type for variance that allows for granular
-        selection of the subsets of model parameters.
-      clip: Number of standard deviations at which to clip randomness to ensure
-        numerical stability.
       rngs: Instance for random number generation.
+      tag: Tag of the state variables.
+      Other arguments are those of
+      `FunctionalVectorizedGaussianRandomField.with_range_of_scales`.
 
     Returns:
       VectorizedGaussianRandomField instance with specified fields.
     """
     if isinstance(dt, np.timedelta64):
       dt = sim_units.nondimensionalize_timedelta64(dt)
-    times = list(
-        int(t)
-        for t in (
-            np.linspace(
-                min_time_hrs ** (1 / power),
-                max_time_hrs ** (1 / power),
-                n_fields,
-            )
-            ** power
-        )
+    scales = _range_of_scales(
+        n_fields,
+        min_time_hrs,
+        max_time_hrs,
+        min_length_km,
+        max_length_km,
+        power,
+        extra_n_constant_fields,
+        axis_name,
     )
-    lengths = list(
-        int(l)
-        for l in (
-            np.linspace(
-                min_length_km ** (1 / power),
-                max_length_km ** (1 / power),
-                n_fields,
-            )
-            ** power
-        )
-    )
-    correlation_times = [f'{t} hours' for t in times]
-    correlation_lengths = [f'{l} km' for l in lengths]
-    variances = [1.0] * n_fields
-
-    if extra_n_constant_fields > 0:
-      constant_time_hrs = 24 * 365 * 1000  # 1000 years in hours
-      constant_length_km = 40_075 * 10  # 10x circumference of earth in km
-      for _ in range(extra_n_constant_fields):
-        correlation_times.append(f'{constant_time_hrs} hours')
-        correlation_lengths.append(f'{constant_length_km} km')
-        variances.append(1.0)
-
-    axis = cx.SizedAxis(axis_name, n_fields + extra_n_constant_fields)
     return cls.construct(
         ylm_map=ylm_map,
         dt=dt,
         sim_units=sim_units,
-        axis=axis,
-        correlation_times=correlation_times,
-        correlation_lengths=correlation_lengths,
-        variances=variances,
+        **scales,
         clip=clip,
         correlation_time_type=correlation_time_type,
         correlation_length_type=correlation_length_type,

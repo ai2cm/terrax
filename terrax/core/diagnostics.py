@@ -45,7 +45,8 @@ class DiagnosticModule(nnx.Module, abc.ABC):
     """Updates the internal module state from the inputs."""
 
   def __init_subclass__(cls, **kwargs):
-    super().__init_subclass__(pytree=False, **kwargs)
+    kwargs.setdefault('pytree', False)
+    super().__init_subclass__(**kwargs)
 
 
 class TemporalDiagnosticModule(DiagnosticModule):
@@ -66,6 +67,18 @@ class Extract(Protocol):
       **kwargs,
   ) -> dict[str, cx.Field]:
     """Extracts diagnostic fields from the callback method result and args."""
+
+
+class FunctionalDiagnostic(nnx.Module, abc.ABC):
+  """Base class for the configuration of diagnostics, without state variables.
+
+  A `DiagnosticModule` that holds the state in variables is defined as a
+  subclass of it, in the same file.
+  """
+
+  def __init_subclass__(cls, **kwargs):
+    kwargs.setdefault('pytree', False)
+    super().__init_subclass__(**kwargs)
 
 
 def _check_and_get_periods(
@@ -122,11 +135,21 @@ def _update_clock(
 
 
 @nnx.dataclass
-class CumulativeDiagnostic(DiagnosticModule):
-  """Diagnostic that tracks cumulative value of a dictionary of fields."""
+class FunctionalCumulativeDiagnostic(FunctionalDiagnostic):
+  """Configuration of a `CumulativeDiagnostic`, without its state variables.
+
+  Attributes:
+    extract: A callable that computes diagnostic values.
+    extract_coords: Coordinates for each of the diagnostic fields keyed by name.
+  """
 
   extract: Extract = nnx.data()
   extract_coords: dict[str, cx.Coordinate]
+
+
+@nnx.dataclass
+class CumulativeDiagnostic(FunctionalCumulativeDiagnostic, DiagnosticModule):
+  """Diagnostic that tracks cumulative value of a dictionary of fields."""
 
   def __post_init__(self):
     self.cumulatives = {
@@ -150,11 +173,21 @@ class CumulativeDiagnostic(DiagnosticModule):
 
 
 @nnx.dataclass
-class InstantDiagnostic(DiagnosticModule):
-  """Diagnostic that tracks instant value of a dictionary of fields."""
+class FunctionalInstantDiagnostic(FunctionalDiagnostic):
+  """Configuration of an `InstantDiagnostic`, without its state variables.
+
+  Attributes:
+    extract: A callable that computes diagnostic values.
+    extract_coords: Coordinates for each of the diagnostic fields keyed by name.
+  """
 
   extract: Extract = nnx.data()
   extract_coords: dict[str, cx.Coordinate]
+
+
+@nnx.dataclass
+class InstantDiagnostic(FunctionalInstantDiagnostic, DiagnosticModule):
+  """Diagnostic that tracks instant value of a dictionary of fields."""
 
   def __post_init__(self):
     self.instants = {
@@ -178,7 +211,80 @@ class InstantDiagnostic(DiagnosticModule):
 
 
 @nnx.dataclass
-class IntervalDiagnostic(TemporalDiagnosticModule):
+class FunctionalIntervalDiagnostic(FunctionalDiagnostic):
+  """Configuration of an `IntervalDiagnostic`, without its state variables.
+
+  Attributes:
+    extract: A callable that computes diagnostic values.
+    extract_coords: Coordinates for each of the diagnostic fields keyed by name.
+    interval: The total time interval or a dictionary of time intervals over
+      which to compute accumulated diagnostics.
+    resolution: The duration of sub-intervals over which values are accumulated.
+    default_timedelta: Time increment to use in `advance_clock` if
+      explicit `timedelta` is not provided in the inputs. If specified,
+      `resolution` (and `accumulation_frequency`, if set) must be a multiple of
+      `default_timedelta`.
+    accumulation_frequency: Optional frequency at which diagnostic values are
+      accumulated in `advance_clock`. If specified, `resolution` must be a
+      multiple of `accumulation_frequency`.
+    include_instant: Whether to include `{k}_instant` diagnostics with values
+      from the most recent `__call__`.
+    include_dt_offset: Whether to include `timedelta_since_sub_interval` for the
+      time since the last sub-interval update.
+    interval_axis: The coordinate axis for the interval dimension.
+    periods: The number of `resolution` sub-intervals that are tracked.
+  """
+
+  extract: Extract = nnx.data()
+  extract_coords: dict[str, cx.Coordinate]
+  interval: np.timedelta64 | dict[str, np.timedelta64]
+  resolution: np.timedelta64
+  default_timedelta: np.timedelta64 | None = None
+  accumulation_frequency: np.timedelta64 | None = None
+  include_instant: bool = False
+  include_dt_offset: bool = False
+  interval_axis: coordinates.TimeDelta = nnx.static(init=False)
+  periods: int = nnx.static(init=False)
+
+  def __post_init__(self):
+    if isinstance(self.interval, np.timedelta64):
+      self._intervals = {'': self.interval}
+    else:
+      self._intervals = self.interval
+
+    max_interval = np.timedelta64(0, 's')
+    for name, interval in self._intervals.items():
+      _check_and_get_periods(interval, self.resolution, f'interval[{name}]')
+      max_interval = max(max_interval, interval)
+
+    self.periods = _check_and_get_periods(
+        max_interval, self.resolution, 'max_interval'
+    )
+
+    if self.accumulation_frequency is not None:
+      if self.resolution % self.accumulation_frequency != np.timedelta64(
+          0, 's'
+      ):
+        raise ValueError(
+            f'{self.resolution=} must be a multiple of '
+            f'{self.accumulation_frequency=}.'
+        )
+      if self.default_timedelta is not None:
+        timedelta = self.default_timedelta
+        if self.accumulation_frequency % timedelta != np.timedelta64(0, 's'):
+          raise ValueError(
+              f'{self.accumulation_frequency=} must be a multiple of '
+              f'{self.default_timedelta=}.'
+          )
+
+    interval_deltas = np.arange(-self.periods, 0) * self.resolution
+    self.interval_axis = coordinates.TimeDelta(interval_deltas)
+
+
+@nnx.dataclass
+class IntervalDiagnostic(
+    FunctionalIntervalDiagnostic, TemporalDiagnosticModule
+):
   """A diagnostic that tracks interval-accumulated values of fields.
 
   This diagnostic tracks values accumulated over time `interval`, discretized
@@ -216,77 +322,23 @@ class IntervalDiagnostic(TemporalDiagnosticModule):
     IntervalDiagnostic(get_temp, temp_coords, seven_days, resolution=one_day)
 
   Attributes:
-    extract: A callable that computes diagnostic values.
-    extract_coords: Coordinates for each of the diagnostic fields keyed by name.
-    interval: The total time interval or a dictionary of time intervals over
-      which to compute accumulated diagnostics.
-    resolution: The duration of sub-intervals over which values are accumulated.
-    default_timedelta: Time increment to use in `advance_clock` if
-      explicit `timedelta` is not provided in the inputs. If specified,
-      `resolution` (and `accumulation_frequency`, if set) must be a multiple of
-      `default_timedelta`.
-    accumulation_frequency: Optional frequency at which diagnostic values are
-      accumulated in `advance_clock`. If specified, `resolution` must be a
-      multiple of `accumulation_frequency`.
-    include_instant: Whether to include `{k}_instant` diagnostics with values
-      from the most recent `__call__`.
-    include_dt_offset: Whether to include `timedelta_since_sub_interval` for the
-      time since the last sub-interval update.
     dt_mod_freq: Time since the last sub-interval update.
     since_last_update: The accumulated values since the last sub-interval.
     latest_update: The accumulated values from `__call__` since the last
       `advance_clock` when `accumulation_frequency` is set.
     per_period: The accumulated values for each `resolution` sub-interval.
-    interval_axis: The coordinate axis for the interval dimension.
   """
 
-  extract: Extract = nnx.data()
-  extract_coords: dict[str, cx.Coordinate]
-  interval: np.timedelta64 | dict[str, np.timedelta64]
-  resolution: np.timedelta64
-  default_timedelta: np.timedelta64 | None = None
-  accumulation_frequency: np.timedelta64 | None = None
-  include_instant: bool = False
-  include_dt_offset: bool = False
   dt_mod_freq: typing.Diagnostic = nnx.data(init=False)
   since_last_update: dict[str, typing.Diagnostic] = nnx.data(
       init=False
   )
   latest_update: dict[str, typing.Diagnostic] = nnx.data(init=False)
-  interval_axis: coordinates.TimeDelta = nnx.static(init=False)
   per_period: dict[str, typing.Diagnostic] = nnx.data(init=False)
-  periods: int = nnx.static(init=False)
 
   def __post_init__(self):
-    if isinstance(self.interval, np.timedelta64):
-      self._intervals = {'': self.interval}
-    else:
-      self._intervals = self.interval
-
-    max_interval = np.timedelta64(0, 's')
-    for name, interval in self._intervals.items():
-      _check_and_get_periods(interval, self.resolution, f'interval[{name}]')
-      max_interval = max(max_interval, interval)
-
-    self.periods = _check_and_get_periods(
-        max_interval, self.resolution, 'max_interval'
-    )
-
+    super().__post_init__()
     if self.accumulation_frequency is not None:
-      if self.resolution % self.accumulation_frequency != np.timedelta64(
-          0, 's'
-      ):
-        raise ValueError(
-            f'{self.resolution=} must be a multiple of '
-            f'{self.accumulation_frequency=}.'
-        )
-      if self.default_timedelta is not None:
-        timedelta = self.default_timedelta
-        if self.accumulation_frequency % timedelta != np.timedelta64(0, 's'):
-          raise ValueError(
-              f'{self.accumulation_frequency=} must be a multiple of '
-              f'{self.default_timedelta=}.'
-          )
       self.latest_update = {
           k: Diagnostic(cx.field(jnp.zeros(c.shape), c))
           for k, c in self.extract_coords.items()
@@ -299,8 +351,6 @@ class IntervalDiagnostic(TemporalDiagnosticModule):
         k: Diagnostic(cx.field(jnp.zeros(c.shape), c))
         for k, c in self.extract_coords.items()
     }
-    interval_deltas = np.arange(-self.periods, 0) * self.resolution
-    self.interval_axis = coordinates.TimeDelta(interval_deltas)
     with_intrvl = lambda c: cx.coords.compose(self.interval_axis, c)
     self.per_period = {
         k: Diagnostic(cx.field(jnp.zeros(with_intrvl(c).shape), with_intrvl(c)))
@@ -407,14 +457,8 @@ class IntervalDiagnostic(TemporalDiagnosticModule):
 
 
 @nnx.dataclass
-class TimeOffsetDiagnostic(TemporalDiagnosticModule):
-  """A diagnostic that tracks field values at given backwards-looking offset.
-
-  This diagnostic enables retrieval of field values saved at previous simulation
-  steps. A call to ``diagnostic_values`` returns values with teporal `offset`
-  that are saved on the module's internal state. To provide the temporal context
-  for the value updates, this module requires an explicit call to
-  `advance_clock` method.
+class FunctionalTimeOffsetDiagnostic(FunctionalDiagnostic):
+  """Configuration of a `TimeOffsetDiagnostic`, without its state variables.
 
   Attributes:
     extract: A callable that computes diagnostic values.
@@ -429,10 +473,8 @@ class TimeOffsetDiagnostic(TemporalDiagnosticModule):
       since the last sub-interval update, useful for debugging.
     output_mapping: Dict providing optional renaming for keys in diagnostic
       values mapping default suffixed keys to user-specified ones.
-    dt_mod_freq: Time since the last interval update.
-    latest_update: The most recent values from `__call__`.
-    past_values: The stored values for each `resolution` step into the past.
     offset_axis: The coordinate axis for the offset dimension.
+    periods: The number of `resolution` steps into the past that are stored.
   """
 
   extract: Extract = nnx.data()
@@ -442,10 +484,7 @@ class TimeOffsetDiagnostic(TemporalDiagnosticModule):
   default_timedelta: np.timedelta64 | None = nnx.static(default=None)
   include_dt_offset: bool = nnx.static(default=False)
   output_mapping: dict[str, str] = nnx.static(default_factory=dict)
-  dt_mod_freq: typing.Diagnostic = nnx.data(init=False)
-  latest_update: dict[str, typing.Diagnostic] = nnx.data(init=False)
   offset_axis: coordinates.TimeDelta = nnx.static(init=False)
-  past_values: dict[str, typing.Diagnostic] = nnx.data(init=False)
   periods: int = nnx.static(init=False)
 
   def __post_init__(self):
@@ -461,13 +500,39 @@ class TimeOffsetDiagnostic(TemporalDiagnosticModule):
     self.periods = _check_and_get_periods(
         max_offset, self.resolution, 'max_offset'
     )
+    offset_deltas = np.arange(-self.periods, 1) * self.resolution
+    self.offset_axis = coordinates.TimeDelta(offset_deltas)
+
+
+@nnx.dataclass
+class TimeOffsetDiagnostic(
+    FunctionalTimeOffsetDiagnostic, TemporalDiagnosticModule
+):
+  """A diagnostic that tracks field values at given backwards-looking offset.
+
+  This diagnostic enables retrieval of field values saved at previous simulation
+  steps. A call to ``diagnostic_values`` returns values with teporal `offset`
+  that are saved on the module's internal state. To provide the temporal context
+  for the value updates, this module requires an explicit call to
+  `advance_clock` method.
+
+  Attributes:
+    dt_mod_freq: Time since the last interval update.
+    latest_update: The most recent values from `__call__`.
+    past_values: The stored values for each `resolution` step into the past.
+  """
+
+  dt_mod_freq: typing.Diagnostic = nnx.data(init=False)
+  latest_update: dict[str, typing.Diagnostic] = nnx.data(init=False)
+  past_values: dict[str, typing.Diagnostic] = nnx.data(init=False)
+
+  def __post_init__(self):
+    super().__post_init__()
     self.dt_mod_freq = typing.Diagnostic(cx.field(jdt.Timedelta()))
     self.latest_update = {
         k: Diagnostic(cx.field(jnp.zeros(c.shape), c))
         for k, c in self.extract_coords.items()
     }
-    offset_deltas = np.arange(-self.periods, 1) * self.resolution
-    self.offset_axis = coordinates.TimeDelta(offset_deltas)
     with_offset = lambda c: cx.coords.compose(self.offset_axis, c)
     self.past_values = {
         k: Diagnostic(cx.field(jnp.zeros(with_offset(c).shape), with_offset(c)))

@@ -43,6 +43,7 @@ import jax.nn
 import jax.numpy as jnp
 import jax_datetime as jdt
 from terrax.core import boundaries
+from terrax.core import contexts
 from terrax.core import coordinates
 from terrax.core import interpolators
 from terrax.core import normalizations
@@ -75,8 +76,26 @@ class TransformParams(nnx.Variable):
   """Custom variable class for transform parameters."""
 
 
+def _keeping_context(call):
+  """Returns `call` of a transform, raising if it loses a context it is given."""
+
+  @functools.wraps(call)
+  def checked_call(self, inputs, *args, **kwargs):
+    outputs = call(self, inputs, *args, **kwargs)
+    contexts.check_outputs(self, inputs, outputs)
+    return outputs
+
+  return checked_call
+
+
 class TransformABC(nnx.Module, abc.ABC):
-  """Abstract base class for pytree transforms."""
+  """Abstract base class for pytree transforms.
+
+  A transform maps a dict of fields to a dict of fields. Called by a model
+  whose state is held by the caller, it is given `contexts.Inputs`, fields
+  with the context of the model, and must return `contexts.Inputs`; see
+  `contexts.like`.
+  """
 
   @abc.abstractmethod
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
@@ -85,11 +104,22 @@ class TransformABC(nnx.Module, abc.ABC):
   def output_shapes(
       self, input_shapes: dict[str, cx.Field]
   ) -> dict[str, cx.Field]:
+    if isinstance(input_shapes, contexts.Inputs):
+      # `Inputs` is not a pytree, so its parts are passed to `eval_shape`.
+      def call_with_context(transform, fields, context):
+        return dict(transform(contexts.Inputs(fields, context)))
+
+      return nnx.eval_shape(
+          call_with_context, self, input_shapes.fields, input_shapes.context
+      )
     call_dispatch = lambda transform, inputs: transform(inputs)
     return nnx.eval_shape(call_dispatch, self, input_shapes)
 
   def __init_subclass__(cls, pytree: bool = False, **kwargs):
     super().__init_subclass__(pytree=pytree, **kwargs)
+    call = cls.__dict__.get('__call__')
+    if call is not None and not getattr(call, '__isabstractmethod__', False):
+      cls.__call__ = _keeping_context(call)
 
 
 class PytreeTransformABC(TransformABC, pytree=True):
@@ -230,7 +260,7 @@ class Empty(PytreeTransformABC):
   """
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
-    return {}
+    return contexts.like(inputs, {})
 
 
 @nnx.dataclass
@@ -257,7 +287,9 @@ class PrescribedFields(PytreeTransformABC):
     }
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
-    return {k: v.get_value() for k, v in self.prescribed_fields.items()}
+    return contexts.like(
+        inputs, {k: v.get_value() for k, v in self.prescribed_fields.items()}
+    )
 
   def update_from_xarray(
       self,
@@ -317,7 +349,9 @@ class Broadcast(PytreeTransformABC):
     # do not align, an error will be raised during broadcasting.
     ndims = {k: v.ndim for k, v in inputs.items()}
     ref = inputs[max(ndims, key=ndims.get)]  # get key of the largest ndim.  # pyrefly: ignore[no-matching-overload]
-    return {k: v.broadcast_like(ref) for k, v in inputs.items()}
+    return contexts.like(
+        inputs, {k: v.broadcast_like(ref) for k, v in inputs.items()}
+    )
 
 
 @nnx.dataclass
@@ -460,7 +494,9 @@ class SelectKeys(PytreeTransformABC):
       final_keys = set(inputs.keys()) - selected_keys
     else:
       final_keys = selected_keys
-    return {k: v for k, v in inputs.items() if k in final_keys}
+    return contexts.like(
+        inputs, {k: v for k, v in inputs.items() if k in final_keys}
+    )
 
 
 @nnx.dataclass
@@ -526,7 +562,9 @@ class FilterByCoord(PytreeTransformABC):
     else:
       final_keys = selected_keys
 
-    return {k: v for k, v in inputs.items() if k in final_keys}
+    return contexts.like(
+        inputs, {k: v for k, v in inputs.items() if k in final_keys}
+    )
 
 
 @nnx.dataclass
@@ -565,7 +603,7 @@ class Sequential(TransformABC):
         inputs = inputs | extra
       else:
         inputs = transform(inputs)
-    return inputs
+    return contexts.like(inputs, inputs)
 
 
 @nnx.dataclass
@@ -645,7 +683,7 @@ class Merge(TransformABC):
           if feature_key in all_features:
             raise ValueError(f'Encountered duplicate {feature_key=}')
         all_features[feature_key] = v
-    return all_features
+    return contexts.like(inputs, all_features)
 
 
 @nnx.dataclass
@@ -681,7 +719,7 @@ class Isel(PytreeTransformABC):
     unused_indexers = set(self.indexers) - used_indexers
     if unused_indexers:
       raise ValueError(f'Dimensions {unused_indexers} not found in inputs.')
-    return outputs
+    return contexts.like(inputs, outputs)
 
 
 @nnx.dataclass
@@ -770,7 +808,7 @@ class Sel(PytreeTransformABC):
     unused_indexers = set(self.indexers) - used_indexers
     if unused_indexers:
       raise ValueError(f'Dimensions {unused_indexers} not found in inputs.')
-    return outputs
+    return contexts.like(inputs, outputs)
 
 
 @nnx.dataclass
@@ -888,7 +926,7 @@ class SplitAxis(PytreeTransformABC):
 
     if self.include_remaining:
       outputs |= {k: v for k, v in inputs.items() if k not in to_split}
-    return outputs
+    return contexts.like(inputs, outputs)
 
 
 @nnx.dataclass
@@ -948,7 +986,7 @@ class ConcatFields(PytreeTransformABC):
             f'out_key={self.out_key!r} collides with an unselected key.'
         )
       outputs |= remaining
-    return outputs
+    return contexts.like(inputs, outputs)
 
 
 @nnx.dataclass
@@ -992,8 +1030,10 @@ class ApplyToKeys(TransformABC):
     else:
       keep_as_is = {}
     if not to_transform and not self.strict:
-      return keep_as_is
-    return self.transform(to_transform) | keep_as_is
+      return contexts.like(inputs, keep_as_is)
+    return contexts.like(
+        inputs, self.transform(contexts.like(inputs, to_transform)) | keep_as_is
+    )
 
 
 @nnx.dataclass
@@ -1039,7 +1079,9 @@ class ApplyToFilteredKeys(TransformABC):
       keep_as_is = {k: v for k, v in inputs.items() if k not in to_transform}
     else:
       keep_as_is = {}
-    return self.transform(to_transform) | keep_as_is
+    return contexts.like(
+        inputs, self.transform(contexts.like(inputs, to_transform)) | keep_as_is
+    )
 
 
 @nnx.dataclass
@@ -1080,8 +1122,8 @@ class SwitchOnKeys(TransformABC):
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     keys = (self.keys,) if isinstance(self.keys, str) else self.keys
     if all(k in inputs for k in keys):
-      return self.transform(inputs)
-    return self.otherwise(inputs)
+      return contexts.like(inputs, self.transform(inputs))
+    return contexts.like(inputs, self.otherwise(inputs))
 
 
 # TODO(dkochkov): Remove this deprecated alias.
@@ -1123,7 +1165,9 @@ class ApplyFnToKeys(PytreeTransformABC):
       keep_as_is = {k: v for k, v in inputs.items() if k not in to_transform}
     else:
       keep_as_is = {}
-    return {k: self.fn(v) for k, v in to_transform.items()} | keep_as_is
+    return contexts.like(
+        inputs, {k: self.fn(v) for k, v in to_transform.items()} | keep_as_is
+    )
 
 
 @nnx.dataclass
@@ -1166,7 +1210,8 @@ class WrapFn(TransformABC):
   kwargs: dict[str, Any] | None = None
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
-    inputs = inputs.copy()  # avoid mutating inputs when splitting keys.
+    source = inputs
+    inputs = dict(inputs)  # avoid mutating inputs when splitting keys.
     fn_kwargs = dict(self.kwargs) if self.kwargs is not None else {}
     if self.bind_inputs is not None:
       for arg_name, input_key in self.bind_inputs.items():
@@ -1208,7 +1253,7 @@ class WrapFn(TransformABC):
       outputs = dict(zip(out_keys, result))
     else:
       raise TypeError(f'Unexpected return type {type(result)} from {self.fn}')
-    return outputs
+    return contexts.like(source, outputs)
 
 
 @nnx.dataclass
@@ -1253,6 +1298,7 @@ class ScanOverAxis(TransformABC):
     ax = _get_shared_axis(inputs, self.axis)  # raises if ax is not 1d.
     ax_name = ax.dims[0] if isinstance(ax, cx.Coordinate) else ax
     assert isinstance(ax_name, str)
+    source = inputs
     original_order = {k: v.dims for k, v in inputs.items()}
     inputs = {k: v.order_as(ax_name, ...) for k, v in inputs.items()}
     inputs = cx.untag(inputs, ax_name)
@@ -1277,7 +1323,7 @@ class ScanOverAxis(TransformABC):
         )
         for k, v in scanned.items()
     }
-    return scanned
+    return contexts.like(source, scanned)
 
 
 @nnx.dataclass
@@ -1327,7 +1373,7 @@ class ShiftFields(PytreeTransformABC):
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     shift = self.shift.get_value()
     shift_fn = lambda x: x + shift
-    return {k: shift_fn(v) for k, v in inputs.items()}
+    return contexts.like(inputs, {k: shift_fn(v) for k, v in inputs.items()})
 
 
 class ScaleFields(PytreeTransformABC):
@@ -1357,8 +1403,8 @@ class ScaleFields(PytreeTransformABC):
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     scale = self.scale.get_value()
     if isinstance(scale, dict):
-      return {k: v * scale[k] for k, v in inputs.items()}
-    return {k: v * scale for k, v in inputs.items()}
+      return contexts.like(inputs, {k: v * scale[k] for k, v in inputs.items()})
+    return contexts.like(inputs, {k: v * scale for k, v in inputs.items()})
 
 
 class StandardizeFields(PytreeTransformABC):
@@ -1405,9 +1451,14 @@ class StandardizeFields(PytreeTransformABC):
       is_dict = lambda x: isinstance(x, dict)
       shifts = shifts if is_dict(shifts) else same_value_dict(shifts)
       scales = scales if is_dict(scales) else same_value_dict(scales)
-      return {k: scale_fn(v, shifts[k], scales[k]) for k, v in inputs.items()}
+      return contexts.like(
+          inputs,
+          {k: scale_fn(v, shifts[k], scales[k]) for k, v in inputs.items()},
+      )
     else:
-      return {k: scale_fn(v, shifts, scales) for k, v in inputs.items()}
+      return contexts.like(
+          inputs, {k: scale_fn(v, shifts, scales) for k, v in inputs.items()}
+      )
 
 
 @nnx.dataclass
@@ -1575,7 +1626,7 @@ class InpaintHarmonics(TransformABC):
           for k in inputs
       }
 
-    return current_guess
+    return contexts.like(inputs, current_guess)
 
 
 @nnx.dataclass
@@ -1618,7 +1669,7 @@ class Regrid(PytreeTransformABC):
   def __call__(
       self, inputs: dict[str, cx.Field] | cx.Field
   ) -> dict[str, cx.Field] | cx.Field:
-    return self.regridder(inputs)
+    return contexts.like(inputs, self.regridder(inputs))
 
 
 @nnx.dataclass
@@ -1827,8 +1878,8 @@ class ComputeMasks(PytreeTransformABC):
       assert self.output_key is not None
       combine = jnp.logical_and if combine_method == 'all' else jnp.logical_or
       combined = functools.reduce(cx.cmap(combine), outputs.values())
-      return {self.output_key: combined}
-    return outputs
+      return contexts.like(inputs, {self.output_key: combined})
+    return contexts.like(inputs, outputs)
 
 
 @nnx.dataclass
@@ -1879,7 +1930,7 @@ class ApplyOverMasks(TransformABC):
       if mask is None:
         raise ValueError(f'No mask found for {k=}')
       outputs[k] = apply_mask_fn(v, mask)
-    return outputs
+    return contexts.like(inputs, outputs)
 
 
 class Nondimensionalize(PytreeTransformABC):
@@ -1926,7 +1977,7 @@ class Nondimensionalize(PytreeTransformABC):
     result = {}
     for k, v in inputs.items():
       result[k] = self._nondim_field(v, k)
-    return result
+    return contexts.like(inputs, result)
 
 
 class Redimensionalize(PytreeTransformABC):
@@ -1971,7 +2022,7 @@ class Redimensionalize(PytreeTransformABC):
     result = {}
     for k, v in inputs.items():
       result[k] = self._redim_field(v, k)
-    return result
+    return contexts.like(inputs, result)
 
 
 @nnx.dataclass
@@ -1993,7 +2044,9 @@ class StripPrefix(PytreeTransformABC):
   prefix: str
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
-    return {k.removeprefix(self.prefix): v for k, v in inputs.items()}
+    return contexts.like(
+        inputs, {k.removeprefix(self.prefix): v for k, v in inputs.items()}
+    )
 
 
 @nnx.dataclass
@@ -2021,7 +2074,7 @@ class RenameKeys(PytreeTransformABC):
       if new_key in outputs:
         raise ValueError(f'Duplicate key after renaming: {new_key}')
       outputs[new_key] = v
-    return outputs
+    return contexts.like(inputs, outputs)
 
 
 @nnx.dataclass
@@ -2075,12 +2128,15 @@ class Relu(PytreeTransformABC):
   include_remaining: bool = True
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
-    return ApplyFnToKeys(
-        fn=cx.cpmap(jax.nn.relu),
-        keys=self.keys,
-        invert=self.invert,
-        include_remaining=self.include_remaining,
-    )(inputs)
+    return contexts.like(
+        inputs,
+        ApplyFnToKeys(
+            fn=cx.cpmap(jax.nn.relu),
+            keys=self.keys,
+            invert=self.invert,
+            include_remaining=self.include_remaining,
+        )(inputs),
+    )
 
 
 class StreamNorm(TransformABC):
@@ -2168,7 +2224,9 @@ class StreamNorm(TransformABC):
         mask = None
     else:
       mask = None
-    return self.stream_norm(inputs, self.update_stats, mask=mask)
+    return contexts.like(
+        inputs, self.stream_norm(inputs, self.update_stats, mask=mask)
+    )
 
   @classmethod
   def for_inputs_struct(
@@ -2282,7 +2340,10 @@ class NodalToModal(PytreeTransformABC):
       keep_as_is = {k: v for k, v in inputs.items() if k not in to_transform}
     else:
       keep_as_is = {}
-    return self._transform(to_transform) | keep_as_is
+    return contexts.like(
+        inputs,
+        self._transform(contexts.like(inputs, to_transform)) | keep_as_is,
+    )
 
 
 @nnx.dataclass
@@ -2324,7 +2385,10 @@ class ModalToNodal(PytreeTransformABC):
       keep_as_is = {k: v for k, v in inputs.items() if k not in to_transform}
     else:
       keep_as_is = {}
-    return self._transform(to_transform) | keep_as_is
+    return contexts.like(
+        inputs,
+        self._transform(contexts.like(inputs, to_transform)) | keep_as_is,
+    )
 
 
 @nnx.dataclass
@@ -2431,7 +2495,7 @@ class ConstrainToCoarse(TransformABC):
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     hres_outputs = self.raw_hres_transform(inputs)
     if not self.keys:
-      return hres_outputs
+      return contexts.like(inputs, hres_outputs)
     coarse_outputs = self.ref_coarse_transform(inputs)
 
     for key in self.keys:
@@ -2452,7 +2516,7 @@ class ConstrainToCoarse(TransformABC):
       upsampled_ratio = self.regrid_to_hres({key: ratio})[key]
       conserved_hres_field = hres_field * upsampled_ratio
       hres_outputs[key] = conserved_hres_field
-    return hres_outputs
+    return contexts.like(inputs, hres_outputs)
 
 
 @nnx.dataclass
@@ -2488,7 +2552,7 @@ class VelocityFromDivCurl(PytreeTransformABC):
     u, v = spherical_harmonics.vor_div_to_uv_nodal(
         vorticity, divergence, self.ylm_map, clip=self.clip
     )
-    return {self.u_key: u, self.v_key: v}
+    return contexts.like(inputs, {self.u_key: u, self.v_key: v})
 
 
 @nnx.dataclass
@@ -2523,7 +2587,9 @@ class VelocityToDivCurl(PytreeTransformABC):
     vorticity, div = spherical_harmonics.uv_nodal_to_vor_div_modal(
         u, v, self.ylm_map, clip=self.clip
     )
-    return {self.divergence_key: div, self.vorticity_key: vorticity}
+    return contexts.like(
+        inputs, {self.divergence_key: div, self.vorticity_key: vorticity}
+    )
 
 
 @nnx.dataclass
@@ -2553,7 +2619,7 @@ class ToWindSpeed(PytreeTransformABC):
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     u, v = inputs[self.u_key], inputs[self.v_key]
-    return {self.out_key: cx.cmap(jnp.hypot)(u, v)}
+    return contexts.like(inputs, {self.out_key: cx.cmap(jnp.hypot)(u, v)})
 
 
 @nnx.dataclass
@@ -2712,7 +2778,8 @@ class ExtractLocalPatchFromGrid(PytreeTransformABC):
 
   @nnx.jit
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
-    inputs = inputs.copy()
+    source = inputs
+    inputs = dict(inputs)
     if self.lon_query_key not in inputs or self.lat_query_key not in inputs:
       raise ValueError(
           f'Inputs must contain {self.lon_query_key} and {self.lat_query_key}.'
@@ -2789,7 +2856,7 @@ class ExtractLocalPatchFromGrid(PytreeTransformABC):
               )
           )
 
-    return outputs
+    return contexts.like(source, outputs)
 
 
 def _sanitize_nans(values: typing.Pytree) -> typing.Pytree:
@@ -2916,7 +2983,7 @@ class SanitizeGradients(TransformABC):
           state_updates,
       )
       nnx.update(self.transform, updated_state)
-    return out
+    return contexts.like(inputs, out)
 
 
 #
@@ -2964,7 +3031,7 @@ class FillNaNs(PytreeTransformABC):
     outputs = {k: fill_nans(v) for k, v in to_transform.items()}
     if self.include_remaining:
       outputs.update({k: v for k, v in inputs.items() if k not in to_transform})
-    return outputs
+    return contexts.like(inputs, outputs)
 
 
 @nnx.dataclass
@@ -2985,6 +3052,7 @@ class FullLike(PytreeTransformABC):
     >>> transform(inputs)['lag'].data
     Array([nan, nan], dtype=float32)
   """
+
   keys: Sequence[str]
   like: str
   fill_value: float | None = None
@@ -2994,7 +3062,7 @@ class FullLike(PytreeTransformABC):
     with jax.ensure_compile_time_eval():
       fill_value = jnp.nan if self.fill_value is None else self.fill_value
     full = cx.cmap(functools.partial(jnp.full_like, fill_value=fill_value))
-    return {k: full(template) for k in self.keys}
+    return contexts.like(inputs, {k: full(template) for k in self.keys})
 
 
 @nnx.dataclass
@@ -3041,7 +3109,7 @@ class ApplyMask(PytreeTransformABC):
     outputs = {k: apply_fn(v, mask) for k, v in to_transform.items()}
     if self.include_remaining:
       outputs.update({k: v for k, v in inputs.items() if k not in to_transform})
-    return outputs
+    return contexts.like(inputs, outputs)
 
 
 @nnx.dataclass
@@ -3092,7 +3160,7 @@ class Where(TransformABC):
         results[k] = where_fn(true_val, false_outputs[k], mask)
     if self.include_remaining:
       results.update({k: v for k, v in inputs.items() if k not in results})
-    return results
+    return contexts.like(inputs, results)
 
 
 @nnx.dataclass
@@ -3131,7 +3199,7 @@ class EntrywiseBinaryOp(TransformABC):
     result = {k: mapped_op(first_operand[k], second_operand[k]) for k in keys}
     if self.include_remaining:
       result.update({k: v for k, v in inputs.items() if k not in keys})
-    return result
+    return contexts.like(inputs, result)
 
   @classmethod
   def with_prescribed_fields(
@@ -3195,7 +3263,7 @@ class SigmoidGate(PytreeTransformABC):
     if self.include_remaining:
       skip_keys = {self.value_key, self.gate_key}
       outputs |= {k: v for k, v in inputs.items() if k not in skip_keys}
-    return outputs
+    return contexts.like(inputs, outputs)
 
 
 @nnx.dataclass
@@ -3233,7 +3301,7 @@ class ProjectOntoBasis(TransformABC):
     dims = self.dims_to_contract
     untag_fn = lambda f: cx.untag(f, *dims, allow_missing=self.allow_missing)
     result = tree_dot(untag_fn(inputs_dict), untag_fn(basis_dict))
-    return {self.out_key: result}
+    return contexts.like(inputs, {self.out_key: result})
 
 
 TransformWithOptionalKey = typing.Transform | tuple[str, typing.Transform]

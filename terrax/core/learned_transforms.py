@@ -19,6 +19,7 @@ import math
 import coordax as cx
 from flax import nnx
 import jax.numpy as jnp
+from terrax.core import contexts
 from terrax.core import field_utils
 from terrax.core import parallelism
 from terrax.core import towers
@@ -108,7 +109,7 @@ class ForwardTowerTransform(transforms.TransformABC, nnx.Module):
     in_c = tower_in_dims[0]  # convention: first dim is the input channel.
     out_c = self.tower.out_dims[0]  # convention: first dim is output channel.
     apply_sharding = self.mesh.with_sharding_constraint
-    features = self.inputs_transform(inputs)
+    features = dict(self.inputs_transform(inputs))
     features = apply_sharding(features, self.feature_sharding_schema)
     # Concatenating features and passing them through the tower.
     in_field = _concat_fields(features, self.concat_dims)
@@ -119,7 +120,7 @@ class ForwardTowerTransform(transforms.TransformABC, nnx.Module):
         out_field, out_c, self.target_split_axes
     )
     out_fields = apply_sharding(out_fields, self.result_sharding_schema)
-    return self.out_transform(out_fields)
+    return self.out_transform(contexts.like(inputs, out_fields))
 
   @classmethod
   def build_using_factories(
@@ -211,7 +212,7 @@ class RecurrentTowerTransform(transforms.TransformABC, nnx.Module):
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     apply_sharding = self.mesh.with_sharding_constraint
-    in_features_with_state = self.inputs_transform(inputs)
+    in_features_with_state = dict(self.inputs_transform(inputs))
     in_features_with_state = apply_sharding(
         in_features_with_state, self.feature_sharding_schema
     )
@@ -227,14 +228,14 @@ class RecurrentTowerTransform(transforms.TransformABC, nnx.Module):
     out_fields = field_utils.split_field_axis(
         out_field, out_c, self.target_split_axes
     )
-    out_fields = self.out_transform(out_fields)
+    out_fields = dict(self.out_transform(contexts.like(inputs, out_fields)))
 
     out_carry = (out_carry,) if cx.is_field(out_carry) else out_carry
     for key, val in zip(self.state_keys, out_carry):
       out_fields[key] = val
 
     out_fields = apply_sharding(out_fields, self.result_sharding_schema)
-    return out_fields
+    return contexts.like(inputs, out_fields)
 
   @classmethod
   def build_using_factories(
@@ -357,7 +358,7 @@ class TransformerTowerTransform(transforms.TransformABC, nnx.Module):
     def f_combine(f: dict[str, cx.Field] | None, dims):
       if not f:
         return None
-      f = with_features_sharding(f)
+      f = with_features_sharding(dict(f))
       return _concat_fields(f, dims).tag(in_c)
 
     x = f_combine(self.inputs_transform(inputs), self.concat_dims)
@@ -370,7 +371,7 @@ class TransformerTowerTransform(transforms.TransformABC, nnx.Module):
         out_field, out_c, self.target_split_axes
     )
     out_fields = with_results_sharding(out_fields)
-    return self.out_transform(out_fields)
+    return self.out_transform(contexts.like(inputs, out_fields))
 
   @classmethod
   def build_using_factories(
@@ -516,4 +517,4 @@ class LandSeaIceTowersTransform(transforms.TransformABC, nnx.Module):
           + sea_outputs[k] * sea_weight
           + sea_ice_outputs[k] * sea_ice_weight
       )
-    return result
+    return contexts.like(inputs, result)

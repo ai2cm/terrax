@@ -26,6 +26,7 @@ import jax.numpy as jnp
 import jax_datetime as jdt
 import jax_solar
 import numpy as np
+from terrax.core import contexts
 from terrax.core import coordinates
 from terrax.core import diagnostics
 from terrax.core import dynamic_io
@@ -63,7 +64,7 @@ class RadiationFeatures(transforms.PytreeTransformABC):
         ),
         self.grid,
     )
-    return features
+    return contexts.like(inputs, features)
 
 
 @nnx.dataclass
@@ -73,7 +74,6 @@ class LatitudeFeatures(transforms.PytreeTransformABC):
   grid: coordinates.LonLatGrid
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
-    del inputs  # unused.
     latitudes = jnp.deg2rad(
         self.grid.fields['latitude'].broadcast_like(self.grid).data
     )
@@ -81,7 +81,7 @@ class LatitudeFeatures(transforms.PytreeTransformABC):
         'cos_latitude': cx.field(jnp.cos(latitudes), self.grid),
         'sin_latitude': cx.field(jnp.sin(latitudes), self.grid),
     }
-    return features
+    return contexts.like(inputs, features)
 
 
 @nnx.dataclass
@@ -91,8 +91,7 @@ class DiagnosticValueFeatures(transforms.TransformABC):
   diagnostic_module: diagnostics.DiagnosticModule
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
-    del inputs  # unused
-    return self.diagnostic_module.diagnostic_values()
+    return contexts.like(inputs, self.diagnostic_module.diagnostic_values())
 
 
 @nnx.dataclass
@@ -112,7 +111,7 @@ class ObservationValueFeatures(transforms.TransformABC):
   query: dict[str, cx.Coordinate]
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
-    return self.operator.observe(inputs, self.query)
+    return contexts.like(inputs, self.operator.observe(inputs, self.query))
 
 
 @nnx.dataclass
@@ -157,7 +156,9 @@ class RandomnessFeatures(transforms.TransformABC):
       coord = self.coord
     if self.sample_axis is not None:
       coord = cx.coords.compose(coord, self.sample_axis)
-    return {self.feature_name: self.random_process.state_values(coord)}
+    return contexts.like(
+        inputs, {self.feature_name: self.random_process.state_values(coord)}
+    )
 
 
 @nnx.dataclass
@@ -189,7 +190,7 @@ class DynamicInputFeatures(transforms.TransformABC):
       # pyrefly: ignore[bad-argument-type]
       time = cx.field(jdt.to_timedelta(time_offsets)) + inputs['time']
       data_features = self.dynamic_input_module(time)
-      return {k: data_features[k] for k in self.keys}
+      return contexts.like(inputs, {k: data_features[k] for k in self.keys})
     if self.window_axis is None:
       raise ValueError(
           f'`window_axis` is required to stack values at {time_offsets=}.'
@@ -205,10 +206,96 @@ class DynamicInputFeatures(transforms.TransformABC):
       offset_time = inputs['time'] + cx.field(jdt.to_timedelta(offset))
       features_per_offset.append(self.dynamic_input_module(offset_time))
     stack = cx.cmap(jnp.stack)
-    return {
-        k: stack([f[k] for f in features_per_offset]).tag(self.window_axis)
-        for k in self.keys
-    }
+    return contexts.like(
+        inputs,
+        {
+            k: stack([f[k] for f in features_per_offset]).tag(self.window_axis)
+            for k in self.keys
+        },
+    )
+
+
+def _read_context(
+    values: dict[str, cx.Field], keys: Sequence[str], description: str
+) -> dict[str, cx.Field]:
+  if missing := [k for k in keys if k not in values]:
+    raise ValueError(
+        f'{description} {missing} are not in the context of the inputs, which'
+        f' has {sorted(values)}.'
+    )
+  return {k: values[k] for k in keys}
+
+
+@nnx.dataclass
+class FunctionalDiagnosticValueFeatures(transforms.TransformABC):
+  """Returns values of diagnostics read from the context of the inputs.
+
+  Takes the place of `DiagnosticValueFeatures` in a model whose state is held
+  by the caller, which passes the values in `contexts.Inputs`.
+
+  Attributes:
+    keys: Names of the diagnostic values to return.
+  """
+
+  keys: Sequence[str]
+
+  def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
+    context = contexts.context_of(inputs, self)
+    values = _read_context(context.diagnostics, self.keys, 'Diagnostic values')
+    return contexts.like(inputs, values)
+
+
+@nnx.dataclass
+class FunctionalRandomnessFeatures(transforms.TransformABC):
+  """Returns samples of random processes read from the context of the inputs.
+
+  Takes the place of `RandomnessFeatures` in a model whose state is held by
+  the caller, which evaluates its random processes and passes the samples in
+  `contexts.Inputs`.
+
+  Attributes:
+    keys: Names of the samples to return.
+  """
+
+  keys: Sequence[str]
+
+  def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
+    context = contexts.context_of(inputs, self)
+    values = _read_context(context.randomness, self.keys, 'Random samples')
+    return contexts.like(inputs, values)
+
+
+@nnx.dataclass
+class FunctionalDynamicInputFeatures(transforms.TransformABC):
+  """Returns dynamic inputs read from the context of the inputs.
+
+  Takes the place of `DynamicInputFeatures` in a model whose state is held by
+  the caller. The model slices the dynamic inputs that its components declare
+  with this transform at the time of the state, see
+  `functional_api.sliced_dynamic_inputs`, and passes them in `contexts.Inputs`.
+
+  Attributes:
+    observation_key: Key of the dataset of dynamic inputs read.
+    keys_to_coords: Coordinates of the variables returned, without the
+      `timedelta` axis of the dataset.
+  """
+
+  observation_key: str
+  keys_to_coords: dict[str, cx.Coordinate]
+
+  def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
+    context = contexts.context_of(inputs, self)
+    if self.observation_key not in context.dynamic_inputs:
+      raise ValueError(
+          f'Dynamic inputs {self.observation_key!r} are not in the context of'
+          f' the inputs, which has {sorted(context.dynamic_inputs)}.'
+      )
+    values = _read_context(
+        context.dynamic_inputs[self.observation_key],
+        sorted(self.keys_to_coords),
+        f'Dynamic inputs of {self.observation_key!r}',
+    )
+    return contexts.like(inputs, values)
 
 
 @nnx.dataclass
@@ -218,8 +305,9 @@ class OrographyFeatures(transforms.TransformABC):
   orography_module: orographies.ModalOrography | orographies.Orography
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
-    del inputs  # unused.
-    return {'orography': self.orography_module.nodal_orography}
+    return contexts.like(
+        inputs, {'orography': self.orography_module.nodal_orography}
+    )
 
   def update_from_xarray(
       self,
@@ -239,7 +327,6 @@ class OrographyWithGradsFeatures(transforms.PytreeTransformABC):
   include_raw_orography: bool = True
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
-    del inputs  # unused.
     ylm_map = self.orography_module.ylm_map
     grid = ylm_map.lon_lat_grid
     modal_features = {'orography': self.orography_module.modal_orography}
@@ -264,7 +351,7 @@ class OrographyWithGradsFeatures(transforms.PytreeTransformABC):
     for k, v in all_modal_features.items():
       sec_lat_scale = sec_lat_scales[k.factor_order]
       features[k.name] = ylm_map.to_nodal(v) * sec_lat_scale
-    return features
+    return contexts.like(inputs, features)
 
   def update_from_xarray(
       self,
@@ -293,10 +380,10 @@ class ParamFeatures(transforms.PytreeTransformABC):
     })
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
-    del inputs  # unused.
-    return {
-        k: cx.field(v[...], self.coords[k]) for k, v in self.features.items()
-    }
+    return contexts.like(
+        inputs,
+        {k: cx.field(v[...], self.coords[k]) for k, v in self.features.items()},
+    )
 
   def update_from_xarray(
       self,
@@ -354,7 +441,7 @@ class ClimatologyFeatures(transforms.PytreeTransformABC):
     outputs = {}
     for k, v in self.features.items():
       outputs[k] = slice_fn(v[...], day_idx).tag(self.coords[k])
-    return outputs
+    return contexts.like(inputs, outputs)
 
   def update_from_xarray(
       self,
@@ -479,7 +566,7 @@ class PointCyclicCovariates(transforms.PytreeTransformABC):
     out = cx.cmap(_compute, out_axes='leading')(
         lon, lat, time_offset, days, seconds
     ).tag(self.axis)
-    return {self.output_key: out}
+    return contexts.like(inputs, {self.output_key: out})
 
 
 def _satellite_terms(sat_zenith: typing.Array) -> typing.Array:
@@ -567,7 +654,7 @@ class SatelliteViewingCovariates(transforms.PytreeTransformABC):
       return jnp.concatenate(terms)
 
     out = cx.cmap(_covariates, out_axes=(*fields[0].dims, ...))(*fields)
-    return {self.output_key: out.tag(self.axis)}
+    return contexts.like(inputs, {self.output_key: out.tag(self.axis)})
 
 
 class SensorEmbeddingLookup(transforms.PytreeTransformABC):
@@ -655,4 +742,6 @@ class SensorEmbeddingLookup(transforms.PytreeTransformABC):
           f' {sensor_dim!r} and fallback_to_mean=False.'
       )
     target_coord = cx.coords.compose(ref.coordinate, self.embedding_axis)
-    return {self.feature_name: selected.broadcast_like(target_coord)}
+    return contexts.like(
+        inputs, {self.feature_name: selected.broadcast_like(target_coord)}
+    )

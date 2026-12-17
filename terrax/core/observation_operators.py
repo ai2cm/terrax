@@ -182,7 +182,9 @@ class TransformObservationOperator(ObservationOperatorABC):
       else:
         effective_query[k] = typing.Auxiliary(field)
 
-    return DataObservationOperator(observations).observe({}, effective_query)
+    return DataObservationOperator(dict(observations)).observe(
+        {}, effective_query
+    )
 
 
 @dataclasses.dataclass

@@ -21,6 +21,7 @@ import coordax as cx
 import jax
 import numpy as np
 from terrax.atmosphere import transforms as atmos_transforms
+from terrax.core import contexts
 from terrax.core import coordinates
 from terrax.core import diagnostics
 from terrax.core import parallelism
@@ -288,6 +289,40 @@ class AtmosphereTransformsTest(parameterized.TestCase):
       cx.testing.assert_fields_allclose(
           actual[evap_key], cx.field(expected_evap_val, x)
       )
+
+  def test_functional_constrain_water_budget(self):
+    x = cx.SizedAxis('x', 4)
+    precip_key, evap_key = 'precipitation', 'evaporation'
+    p_plus_e = cx.field(np.array([-1.0, 0.5, 2.0, 3.0]), x)
+    context = contexts.Context(
+        diagnostics={'precipitation_plus_evaporation_rate': p_plus_e}
+    )
+    transform = atmos_transforms.FunctionalConstrainWaterBudget(
+        var_to_constrain=precip_key,
+        precipitation_key=precip_key,
+        evaporation_key=evap_key,
+    )
+    precip_in = cx.field(np.array([-2.0, -1.0, 1.0, 4.0]), x)
+    actual = transform(contexts.Inputs({precip_key: precip_in}, context))
+    # precipitation is max(precip_in, max(p_plus_e, 0)), elementwise:
+    # max(-2, 0), max(-1, 0.5), max(1, 2), max(4, 3).
+    expected_precip = np.array([0.0, 0.5, 2.0, 4.0])
+    self.assertIs(actual.context, context)
+    self.assertCountEqual(actual, [precip_key, evap_key])
+    cx.testing.assert_fields_allclose(
+        actual[precip_key], cx.field(expected_precip, x)
+    )
+    # evaporation is the rest of the budget: p_plus_e - precipitation.
+    cx.testing.assert_fields_allclose(
+        actual[evap_key], cx.field(np.array([-1.0, 0.0, 0.0, -1.0]), x)
+    )
+    with self.subTest('missing_diagnostic'):
+      empty = contexts.Inputs({precip_key: precip_in}, contexts.Context())
+      with self.assertRaisesRegex(ValueError, 'not in diag_values'):
+        transform(empty)
+    with self.subTest('dict'):
+      with self.assertRaisesRegex(TypeError, 'reads the context'):
+        transform({precip_key: precip_in})
 
 
 if __name__ == '__main__':

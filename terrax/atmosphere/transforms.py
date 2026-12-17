@@ -24,6 +24,7 @@ import warnings
 import coordax as cx
 from flax import nnx
 import jax.numpy as jnp
+from terrax.core import contexts
 from terrax.core import coordinates
 from terrax.core import diagnostics
 from terrax.core import spherical_harmonics
@@ -41,6 +42,8 @@ class ToModalWithDivCurl(transforms.PytreeTransformABC):
   v_key: str = 'v_component_of_wind'
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
+    source = inputs
+    inputs = contexts.fields_of(inputs)
     grid = self.ylm_map.lon_lat_grid
     mesh = self.ylm_map.mesh
     if self.u_key not in inputs or self.v_key not in inputs:
@@ -64,7 +67,7 @@ class ToModalWithDivCurl(transforms.PytreeTransformABC):
     modal_outputs['vorticity'] = mesh.with_sharding_constraint(
         self.ylm_map.curl_cos_lat(u, v), 'vertical'
     )
-    return modal_outputs
+    return contexts.like(source, modal_outputs)
 
 
 @nnx.dataclass
@@ -82,7 +85,9 @@ class PressureFeatures(transforms.PytreeTransformABC):
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     if isinstance(self.levels, coordinates.PressureLevels):
-      return {self.feature_name: self.levels.fields['pressure']}
+      return contexts.like(
+          inputs, {self.feature_name: self.levels.fields['pressure']}
+      )
     log_surface_p = self.ylm_map.to_nodal(inputs['log_surface_pressure'])
     surface_p = cx.cmap(jnp.exp)(log_surface_p)
     if isinstance(self.levels, coordinates.SigmaLevels):
@@ -92,7 +97,7 @@ class PressureFeatures(transforms.PytreeTransformABC):
       pressure = self.levels.pressure_centers(surface_p, self.sim_units)
     else:
       raise ValueError(f'Unsupported level type: {type(self.levels)}')
-    return {self.feature_name: pressure}
+    return contexts.like(inputs, {self.feature_name: pressure})
 
 
 class VelocityAndPrognosticsWithModalGradients(transforms.PytreeTransformABC):
@@ -199,8 +204,8 @@ class VelocityAndPrognosticsWithModalGradients(transforms.PytreeTransformABC):
       inputs = transforms.FilterByCoord(
           types=coordinates.SphericalHarmonicGrid
       )(inputs)
-    nodal_features = self._extract_features(inputs)
-    return nodal_features
+    nodal_features = self._extract_features(contexts.fields_of(inputs))
+    return contexts.like(inputs, nodal_features)
 
 
 @nnx.dataclass
@@ -276,7 +281,45 @@ class PrognosticsWithVelocityAndGrads(transforms.PytreeTransformABC):
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     inputs = self.pre_process(inputs)
-    return self._extract_features(inputs)
+    return contexts.like(
+        inputs, self._extract_features(contexts.fields_of(inputs))
+    )
+
+
+def _check_var_to_constrain(
+    var_to_constrain: str, precipitation_key: str, evaporation_key: str
+) -> None:
+  if var_to_constrain not in [precipitation_key, evaporation_key]:
+    raise ValueError(
+        f'{var_to_constrain=} should be either'
+        f' {precipitation_key=} or {evaporation_key=}.'
+    )
+
+
+def _constrain_water_budget(
+    inputs: dict[str, cx.Field],
+    p_plus_e: cx.Field,
+    *,
+    var_to_constrain: str,
+    precipitation_key: str,
+    evaporation_key: str,
+) -> dict[str, cx.Field]:
+  """Returns `inputs` with precipitation and evaporation summing to p_plus_e."""
+  _check_var_to_constrain(var_to_constrain, precipitation_key, evaporation_key)
+  if var_to_constrain not in inputs:
+    raise ValueError(f'{var_to_constrain} not in {inputs.keys()=}')
+  observation = inputs[var_to_constrain]
+  if var_to_constrain == precipitation_key:
+    diagnosed_key = evaporation_key
+    bound = lambda x, a, b: jnp.maximum(x, jnp.maximum(a, b))
+  else:
+    diagnosed_key = precipitation_key
+    bound = lambda x, a, b: jnp.minimum(x, jnp.minimum(a, b))
+  constrained_observation = cx.cmap(bound)(observation, p_plus_e, 0)
+  outputs = inputs.copy()
+  outputs[var_to_constrain] = constrained_observation
+  outputs[diagnosed_key] = p_plus_e - constrained_observation
+  return outputs
 
 
 @nnx.dataclass
@@ -305,14 +348,9 @@ class ConstrainWaterBudget(transforms.TransformABC):
   p_plus_e_key: str = 'precipitation_plus_evaporation_rate'
 
   def __post_init__(self):
-    if self.var_to_constrain not in [
-        self.precipitation_key,
-        self.evaporation_key,
-    ]:
-      raise ValueError(
-          f'{self.var_to_constrain=} should be either'
-          f' {self.precipitation_key=} or {self.evaporation_key=}.'
-      )
+    _check_var_to_constrain(
+        self.var_to_constrain, self.precipitation_key, self.evaporation_key
+    )
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     """Applies constraint."""
@@ -320,32 +358,52 @@ class ConstrainWaterBudget(transforms.TransformABC):
     if self.p_plus_e_key not in diag_values:
       raise ValueError(f'{self.p_plus_e_key} not in {diag_values.keys()=}')
     p_plus_e = diag_values[self.p_plus_e_key]
-    if self.var_to_constrain not in inputs:
-      raise ValueError(f'{self.var_to_constrain} not in {inputs.keys()=}')
-    observation = inputs[self.var_to_constrain]
-    if self.var_to_constrain == self.precipitation_key:
-      diagnosed_key = self.evaporation_key
-      constrained_observation = cx.cmap(
-          lambda x, a, b: jnp.maximum(x, jnp.maximum(a, b))
-      )(observation, p_plus_e, 0)
-      precipitation_and_evaporation = {
-          self.var_to_constrain: constrained_observation,
-          diagnosed_key: p_plus_e - constrained_observation,
-      }
-    elif self.var_to_constrain == self.evaporation_key:
-      diagnosed_key = self.precipitation_key
-      constrained_observation = cx.cmap(
-          lambda x, a, b: jnp.minimum(x, jnp.minimum(a, b))
-      )(observation, p_plus_e, 0)
-      precipitation_and_evaporation = {
-          self.var_to_constrain: constrained_observation,
-          diagnosed_key: p_plus_e - constrained_observation,
-      }
-    else:
-      raise ValueError(
-          f'{self.var_to_constrain=} should be either'
-          f' {self.precipitation_key=} or {self.evaporation_key=}.'
-      )
-    outputs = inputs.copy()
-    outputs.update(precipitation_and_evaporation)
-    return outputs
+    outputs = _constrain_water_budget(
+        contexts.fields_of(inputs),
+        p_plus_e,
+        var_to_constrain=self.var_to_constrain,
+        precipitation_key=self.precipitation_key,
+        evaporation_key=self.evaporation_key,
+    )
+    return contexts.like(inputs, outputs)
+
+
+@nnx.dataclass
+class FunctionalConstrainWaterBudget(transforms.TransformABC):
+  """Constrains precipitation or evaporation based on precipitation+evaporation.
+
+  Applies the constraint of `ConstrainWaterBudget`, reading precipitation +
+  evaporation from the diagnostics in the context of the inputs rather than
+  from a diagnostic module.
+
+  Attributes:
+    var_to_constrain: Key in inputs to constrain, precipitation or evaporation.
+    precipitation_key: Key for precipitation.
+    evaporation_key: Key for evaporation.
+    p_plus_e_key: Key for precipitation + evaporation in the diagnostics of the
+      context.
+  """
+
+  var_to_constrain: str
+  precipitation_key: str
+  evaporation_key: str
+  p_plus_e_key: str = 'precipitation_plus_evaporation_rate'
+
+  def __post_init__(self):
+    _check_var_to_constrain(
+        self.var_to_constrain, self.precipitation_key, self.evaporation_key
+    )
+
+  def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
+    """Applies constraint."""
+    diag_values = contexts.context_of(inputs, self).diagnostics
+    if self.p_plus_e_key not in diag_values:
+      raise ValueError(f'{self.p_plus_e_key} not in {diag_values.keys()=}')
+    outputs = _constrain_water_budget(
+        contexts.fields_of(inputs),
+        diag_values[self.p_plus_e_key],
+        var_to_constrain=self.var_to_constrain,
+        precipitation_key=self.precipitation_key,
+        evaporation_key=self.evaporation_key,
+    )
+    return contexts.like(inputs, outputs)

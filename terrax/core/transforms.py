@@ -145,7 +145,8 @@ class FieldTransformABC(TransformABC):
   ) -> dict[str, cx.Field] | cx.Field:
     if cx.is_field(inputs):
       return self._transform_field(inputs)
-    return {k: self._transform_field(v) for k, v in inputs.items()}
+    outputs = {k: self._transform_field(v) for k, v in inputs.items()}
+    return contexts.like(inputs, outputs)
 
   @abc.abstractmethod
   def _transform_field(self, field: cx.Field) -> cx.Field:
@@ -1669,7 +1670,7 @@ class Regrid(PytreeTransformABC):
   def __call__(
       self, inputs: dict[str, cx.Field] | cx.Field
   ) -> dict[str, cx.Field] | cx.Field:
-    return contexts.like(inputs, self.regridder(inputs))
+    return contexts.like(inputs, self.regridder(contexts.fields_of(inputs)))
 
 
 @nnx.dataclass
@@ -2205,7 +2206,7 @@ class StreamNorm(TransformABC):
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     """Normalizes inputs and optionally updates statistics."""
     if self.compute_masks is not None:
-      masks = self.compute_masks(inputs)
+      masks = contexts.fields_of(self.compute_masks(inputs))
       if self.shared_mask_key is not None:
         mask = masks.get(self.shared_mask_key)
         if not cx.is_field(mask):
@@ -2224,8 +2225,9 @@ class StreamNorm(TransformABC):
         mask = None
     else:
       mask = None
+    fields = contexts.fields_of(inputs)
     return contexts.like(
-        inputs, self.stream_norm(inputs, self.update_stats, mask=mask)
+        inputs, self.stream_norm(fields, self.update_stats, mask=mask)
     )
 
   @classmethod

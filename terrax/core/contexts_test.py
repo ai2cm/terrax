@@ -124,6 +124,27 @@ class TransformsGivenInputsTest(absltest.TestCase):
     self.assertIs(outputs.context, inputs.context)
     self.assertEqual(list(outputs), ['a'])
 
+  def test_field_transform_given_inputs_returns_inputs_with_context(self):
+    # `ExpandDims` transforms each field, through `FieldTransformABC`.
+    axis = cx.DummyAxis('feature', 1)
+    expand = transforms.ExpandDims(axis=axis, loc=_x())
+    with self.subTest('inputs'):
+      inputs = _inputs(a=1.0)
+      outputs = expand(inputs)
+      self.assertIsInstance(outputs, contexts.Inputs)
+      self.assertIs(outputs.context, inputs.context)
+      self.assertEqual(outputs['a'].dims, ('feature', 'x'))
+    with self.subTest('field'):
+      self.assertEqual(expand(_field(1.0)).dims, ('feature', 'x'))
+
+  def test_stream_norm_given_inputs_matches_dict_and_keeps_context(self):
+    norm = transforms.StreamNorm({'a': cx.Scalar()}, skip_unspecified=True)
+    inputs = _inputs(a=1.0, b=2.0)
+    outputs = norm(inputs)
+    self.assertIsInstance(outputs, contexts.Inputs)
+    self.assertIs(outputs.context, inputs.context)
+    chex.assert_trees_all_equal(dict(outputs), norm(inputs.fields))
+
   def test_transform_that_loses_context_raises(self):
     with self.subTest('dict_is_unchecked'):
       outputs = _ReturnsDict()({'a': _field(1.0)})

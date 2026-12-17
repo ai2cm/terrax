@@ -105,7 +105,6 @@ class FunctionalDiagnostic(nnx.Module, abc.ABC):
     super().__init_subclass__(**kwargs)
 
 
-
 def _check_and_get_periods(
     interval: np.timedelta64, resolution: np.timedelta64, name: str = 'interval'
 ) -> int:
@@ -239,9 +238,7 @@ class InstantDiagnostic(FunctionalInstantDiagnostic, DiagnosticModule):
   """
 
   def __post_init__(self):
-    self.instants = {
-        k: Diagnostic(v) for k, v in self.initial_state().items()
-    }
+    self.instants = {k: Diagnostic(v) for k, v in self.initial_state().items()}
 
   def reset_diagnostic_state(self):
     """Resets the internal diagnostic state."""
@@ -464,9 +461,7 @@ class FunctionalIntervalDiagnostic(FunctionalDiagnostic):
     )
 
   def values_of_state(self, state: IntervalDiagnosticState) -> typing.Pytree:
-    """Returns the formatted diagnostics of `state`.
-
-    """
+    """Returns the formatted diagnostics of `state`."""
     values = {}
     periods = self.periods
     for name, interval in self._intervals.items():
@@ -489,9 +484,7 @@ class FunctionalIntervalDiagnostic(FunctionalDiagnostic):
   def updated_state(
       self, state: IntervalDiagnosticState, inputs, *args, **kwargs
   ) -> IntervalDiagnosticState:
-    """Returns `state` with the values extracted from the inputs accumulated.
-
-    """
+    """Returns `state` with the values extracted from the inputs accumulated."""
     diagnostics = self.extract(inputs, *args, **kwargs)
     to_latest = self.accumulation_frequency is not None
     target = dict(state.latest_update if to_latest else state.since_last_update)
@@ -511,7 +504,9 @@ class FunctionalIntervalDiagnostic(FunctionalDiagnostic):
 
 
 @nnx.dataclass
-class IntervalDiagnostic(FunctionalIntervalDiagnostic, TemporalDiagnosticModule):
+class IntervalDiagnostic(
+    FunctionalIntervalDiagnostic, TemporalDiagnosticModule
+):
   """A diagnostic that tracks interval-accumulated values of fields.
 
   Holds the state of a `FunctionalIntervalDiagnostic`, which describes the
@@ -529,9 +524,7 @@ class IntervalDiagnostic(FunctionalIntervalDiagnostic, TemporalDiagnosticModule)
   """
 
   dt_mod_freq: typing.Diagnostic = nnx.data(init=False)
-  since_last_update: dict[str, typing.Diagnostic] = nnx.data(
-      init=False
-  )
+  since_last_update: dict[str, typing.Diagnostic] = nnx.data(init=False)
   latest_update: dict[str, typing.Diagnostic] = nnx.data(init=False)
   per_period: dict[str, typing.Diagnostic] = nnx.data(init=False)
 

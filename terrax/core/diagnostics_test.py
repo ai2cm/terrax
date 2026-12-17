@@ -408,7 +408,9 @@ class DiagnosticsTest(parameterized.TestCase):
   def test_instant_diagnostic_state_held_by_caller(self):
     x_coord = cx.SizedAxis('x', 3)
     extract = lambda x, *args, **kwargs: x
-    diagnostic = diagnostics.FunctionalInstantDiagnostic(extract, {'a': x_coord})
+    diagnostic = diagnostics.FunctionalInstantDiagnostic(
+        extract, {'a': x_coord}
+    )
     with self.subTest('holds_no_state'):
       state_variables = nnx.state(diagnostic, typing.SimulationVariable)
       self.assertEmpty(jax.tree.leaves(state_variables))

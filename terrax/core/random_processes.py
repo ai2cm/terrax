@@ -1037,7 +1037,6 @@ class VectorizedRandomFieldState:
   core: cx.Field
 
 
-
 class FunctionalVectorizedGaussianRandomField(nnx.Module):
   """Vectorized Gaussian random fields whose state is held by the caller.
 

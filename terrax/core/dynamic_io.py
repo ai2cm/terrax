@@ -78,6 +78,61 @@ class DynamicInputModule(nnx.Module, abc.ABC):
     raise NotImplementedError()
 
 
+def _missing_key_error(observation_key: str, dynamic_inputs) -> ValueError:
+  # TODO(dkochkov): Consider allowing partial updates.
+  return ValueError(
+      f'Observation key {observation_key!r} not found in dynamic'
+      f' inputs: {dynamic_inputs.keys()}'
+  )
+
+
+def _time_and_data(
+    inputs: dict[str, cx.Field],
+    observation_key: str,
+    keys_to_coords: dict[str, cx.Coordinate],
+) -> tuple[cx.Field, dict[str, cx.Field]]:
+  """Returns the times and the checked variables of a dataset."""
+  if 'time' not in inputs:
+    raise ValueError(
+        f'Dynamic inputs under key {observation_key!r} do not have the'
+        f" required 'time' variable: {inputs.keys()}"
+    )
+  time = inputs['time']
+  timedelta = cx.coords.extract(time.coordinate, coordinates.TimeDelta)
+  data_dict = {}
+  for k, c in keys_to_coords.items():
+    if k not in inputs:
+      # TODO(dkochkov): Consider allowing partial updates.
+      raise ValueError(
+          f'Key {k!r} not found in dynamic inputs: {inputs.keys()}'
+      )
+    v = inputs[k]
+    v_timedelta = cx.coords.extract(v.coordinate, coordinates.TimeDelta)
+    if v_timedelta != timedelta:
+      raise ValueError(f'{v.coordinate=} does not contain {timedelta=}.')
+    data_coord = cx.coords.replace_axes(v.coordinate, timedelta, cx.Scalar())
+    if data_coord != c:
+      raise ValueError(
+          f'Coordinate mismatch for key {k!r}: {data_coord=} !='
+          f' expected_coord={c}'
+      )
+    data_dict[k] = v
+  return time, data_dict
+
+
+def _slice(
+    available_time: cx.Field, data: dict[str, cx.Field], time: cx.Field
+) -> typing.Fields:
+  """Returns `data` at the most recent of `available_time` for `time`."""
+  outputs = {}
+  for k, v in data.items():
+    field_index_fn = cx.cmap(slice_data_by_time)
+    outputs[k] = field_index_fn(
+        time, available_time.untag('timedelta'), v.untag('timedelta')
+    )
+  return outputs
+
+
 class DynamicInputSlice(DynamicInputModule):
   """Exposes inputs from the most recent available time slice."""
 
@@ -108,49 +163,18 @@ class DynamicInputSlice(DynamicInputModule):
     if self.observation_key not in dynamic_inputs:
       if self.optional_dynamic_spec:
         return
-      # TODO(dkochkov): Consider allowing partial updates.
-      raise ValueError(
-          f'Observation key {self.observation_key!r} not found in dynamic'
-          f' inputs: {dynamic_inputs.keys()}'
-      )
-    inputs = dynamic_inputs[self.observation_key]
-    if 'time' not in inputs:
-      raise ValueError(
-          f'Dynamic inputs under key {self.observation_key!r} do not have the'
-          f" required 'time' variable: {inputs.keys()}"
-      )
-    time = inputs['time']
+      raise _missing_key_error(self.observation_key, dynamic_inputs)
+    time, data_dict = _time_and_data(
+        dynamic_inputs[self.observation_key],
+        self.observation_key,
+        self.keys_to_coords,
+    )
     self.time.set_value(time)
-    timedelta = cx.coords.extract(time.coordinate, coordinates.TimeDelta)
-    data_dict = {}
-    for k, c in self.keys_to_coords.items():
-      if k not in inputs:
-        # TODO(dkochkov): Consider allowing partial updates.
-        raise ValueError(
-            f'Key {k!r} not found in dynamic inputs: {inputs.keys()}'
-        )
-      v = inputs[k]
-      v_timedelta = cx.coords.extract(v.coordinate, coordinates.TimeDelta)
-      if v_timedelta != timedelta:
-        raise ValueError(f'{v.coordinate=} does not contain {timedelta=}.')
-      data_coord = cx.coords.replace_axes(v.coordinate, timedelta, cx.Scalar())
-      if data_coord != c:
-        raise ValueError(
-            f'Coordinate mismatch for key {k!r}: {data_coord=} !='
-            f' expected_coord={c}'
-        )
-      data_dict[k] = v
     self.data.set_value(data_dict)
 
   def __call__(self, time: cx.Field) -> typing.Fields:
     """Returns covariates at the specified time."""
-    outputs = {}
-    for k, v in self.data.get_value().items():
-      field_index_fn = cx.cmap(slice_data_by_time)
-      outputs[k] = field_index_fn(
-          time, self.time.get_value().untag('timedelta'), v.untag('timedelta')
-      )
-    return outputs
+    return _slice(self.time.get_value(), self.data.get_value(), time)
 
   @property
   def inputs_spec(
